@@ -14,7 +14,11 @@
 import type { StepAttempt } from '@coji/durably'
 
 import type { CodeResponse } from '../factory/code-response.js'
-import type { ThresholdException } from '../factory/events.js'
+import type {
+  LaterRoundException,
+  TestException,
+  ThresholdException,
+} from '../factory/events.js'
 import { INTERRUPTED_CHECK } from './failure-details.js'
 import { retryText, type FailureClassification } from './failure-reasons.js'
 import { formatters } from './format.js'
@@ -267,8 +271,23 @@ export interface ReportTestProbe {
    */
   failedOnBase: number
   elapsedMs: number
-  /** One line per side that could not run: `<path> (<side>): <reason>`. */
+  /**
+   * One line per side that could not run: `<path> (<side>): <reason>`. A
+   * base side stopped at its `baseTimeoutMs` is in `baseNotFull` instead.
+   */
   couldNotRun: string[]
+  /**
+   * Of the targets, the ones stopped on the base at their rule's
+   * `baseTimeoutMs` whose candidate side passed (ADR-0065).
+   */
+  unfinishedOnBase: number
+  /**
+   * One line per file whose base side is not a full run of it (ADR-0065):
+   * run with its rule's `baseArgs`, which may stop it at its first
+   * failure, or stopped at its rule's `baseTimeoutMs`. Empty for a record
+   * made without either.
+   */
+  baseNotFull: string[]
 }
 
 /**
@@ -320,6 +339,16 @@ export interface ReportFinding {
    * checked (ADR-0040).
    */
   thresholdException?: ThresholdException
+  /**
+   * The reviewer's mark on a non-blocker the later-round rule alone kept
+   * from blocking, as it said; never checked (ADR-0062).
+   */
+  laterRoundException?: LaterRoundException
+  /**
+   * The reviewer's mark on a test or check finding the shared blocking rule
+   * made a non-blocker, as it said; never checked (ADR-0063).
+   */
+  testException?: TestException
 }
 
 /**
@@ -429,7 +458,8 @@ export interface ReportReviewRound {
   /**
    * `completed` when its verdicts counted. A round run beside a check that
    * failed is `cancelled` when that ended a review still running, and
-   * `discarded` when every review had answered, and `pending` while that
+   * `discarded` when every review had answered, as each one sent does under
+   * `reviewOnFailedCheck: "finish"` (ADR-0064), and `pending` while that
    * check has not completed, still running or ended by an error; none of
    * these counts toward the review rounds or the highlights. The reviews
    * that answered beside a failed check go to the next repair after the
@@ -978,6 +1008,41 @@ export interface BelowThresholdBlockers {
   withoutException: number
 }
 
+/**
+ * One review's kept non-blockers its reviewer marked with
+ * `laterRoundException` (ADR-0062): problems a later round found but, under
+ * "scoped" later rounds, did not block on because they are neither an
+ * earlier blocker left unfixed nor brought by the repair. Only reviews with
+ * one or more are listed, code and spec rounds alike, and only rounds that
+ * counted. Counted from the kept
+ * findings, so a review with more non-blockers than the report keeps may
+ * have more.
+ */
+export interface LaterRoundNonBlockers {
+  stage: 'code' | 'spec'
+  round: number
+  lens: string
+  count: number
+}
+
+/**
+ * One code review's kept non-blockers the shared blocking rule makes worth
+ * a look (ADR-0063), in a round that counted, when the run fixed a
+ * threshold of 1 or more. `aboveThreshold`: non-blockers whose likelihood ×
+ * impact is at or above the threshold, the later-round rule's marked ones
+ * and the marked test or check findings left out; from prompt version 5 the rule says such a finding blocks, so a
+ * count shows a reviewer that under-blocks. `testException`: test or check
+ * findings the reviewer made non-blockers because the failure they miss is
+ * not named. Only reviews with one or more are listed. Counted from the
+ * kept findings.
+ */
+export interface BlockingRuleNonBlockers {
+  round: number
+  lens: string
+  aboveThreshold: number
+  testException: number
+}
+
 /** Each reviewer invocation, retaining its measured values and session decision. */
 export interface ReportReviewCall {
   reviewPass?: 'iterative' | 'final'
@@ -1015,6 +1080,8 @@ export interface LoopReport {
   input: unknown
   output: unknown
   fake: boolean
+  /** The Factory release that initialized this run. */
+  factoryVersion?: string | null
   /** Shared by runs with identical provider/model/effort/context settings. */
   configVersion: string | null
   retryOf?: {
@@ -1027,6 +1094,8 @@ export interface LoopReport {
     runId: string
     candidateCommit: string
     candidateBranch: string
+    /** Set when the candidate's changes were moved onto a newer base. */
+    onto?: { from: string; to: string }
   } | null
   /** The agent call limits; null or absent when the run stored none. */
   agentTimeouts?: ReportAgentTimeouts | null
@@ -1048,6 +1117,24 @@ export interface LoopReport {
    * Absent on a report made before it existed.
    */
   belowThresholdBlockers?: BelowThresholdBlockers[]
+  /**
+   * What a review after a repair could block on, as setup fixed it
+   * (ADR-0062); absent on a run set up before it existed, which reviewed
+   * every round whole.
+   */
+  reviewLaterRounds?: 'scoped' | 'whole'
+  /**
+   * With `parallelReview`, what a failed check did to a review already sent
+   * beside it, as setup fixed it (ADR-0064): "finish", it ran to its
+   * answer for the repair; "cancel", it was ended. Absent without
+   * `parallelReview` and on a run set up before it existed, which
+   * cancelled. Either way such a round is not counted.
+   */
+  reviewOnFailedCheck?: 'finish' | 'cancel'
+  /** See `LaterRoundNonBlockers`; absent on a report made before it existed. */
+  laterRoundNonBlockers?: LaterRoundNonBlockers[]
+  /** See `BlockingRuleNonBlockers`; absent on a report made before it existed. */
+  blockingRuleNonBlockers?: BlockingRuleNonBlockers[]
   summary: RunSummary
   triage: ReportTriage | null
   /**
@@ -1261,7 +1348,7 @@ export const SPEC_STAGES: readonly string[] = [
   'spec-check',
 ]
 
-const STAGE_ORDER = [
+export const STAGE_ORDER = [
   'setup',
   'baseline',
   'preflight',
@@ -1815,7 +1902,9 @@ export function reportToMarkdown(r: LoopReport): string {
     )
   if (r.recheckOf)
     lines.push(
-      `- recheck of: ${r.recheckOf.runId}; unchanged candidate: ${r.recheckOf.candidateCommit}`,
+      r.recheckOf.onto
+        ? `- recheck of: ${r.recheckOf.runId}; candidate moved onto ${r.recheckOf.onto.to} from ${r.recheckOf.onto.from}: ${r.recheckOf.candidateCommit}`
+        : `- recheck of: ${r.recheckOf.runId}; unchanged candidate: ${r.recheckOf.candidateCommit}`,
     )
   if (r.inputs.scope)
     lines.push(
@@ -1834,6 +1923,7 @@ export function reportToMarkdown(r: LoopReport): string {
     `- full loop verified: ${r.fullLoopVerified ? 'yes (real CLI, terminal success, approved)' : 'no (see notes)'}`,
   )
   lines.push(`- output: ${JSON.stringify(r.output)}`)
+  lines.push(`- factory version: ${r.factoryVersion ?? 'unknown'}`)
   lines.push(`- config version: ${fmt(r.configVersion)}`)
   if (r.featureBase) lines.push(`- feature base: ${r.featureBase}`)
   if (r.agentTimeouts)
@@ -1855,6 +1945,22 @@ export function reportToMarkdown(r: LoopReport): string {
   for (const b of r.belowThresholdBlockers ?? [])
     lines.push(
       `- blockers below threshold: ${b.withException + b.withoutException} (${b.lens}, round ${b.round}; ${b.withException} with an exception, ${b.withoutException} without)`,
+    )
+  if (r.reviewLaterRounds)
+    lines.push(
+      `- later review rounds: ${r.reviewLaterRounds} (${r.reviewLaterRounds === 'scoped' ? 'after a repair, a review blocks only on an earlier blocker left unfixed, a defect the repair introduced or a problem inside the repair diff' : 'every round may block on anything'})`,
+    )
+  if (r.reviewOnFailedCheck)
+    lines.push(
+      `- reviews on a failed check: ${r.reviewOnFailedCheck} (${r.reviewOnFailedCheck === 'finish' ? 'a review already sent runs to its answer for the repair' : 'a review still running is cancelled'}; the round is not counted)`,
+    )
+  for (const n of r.blockingRuleNonBlockers ?? [])
+    lines.push(
+      `- non-blockers under the blocking rule: ${n.lens}, round ${n.round}: ${n.aboveThreshold} at or above the threshold, ${n.testException} test or check finding${n.testException === 1 ? '' : 's'} missing no named failure`,
+    )
+  for (const n of r.laterRoundNonBlockers ?? [])
+    lines.push(
+      `- later-round non-blockers: ${n.count} (${n.lens}, ${n.stage} round ${n.round}; outside the repair)`,
     )
   if (r.repairSession) {
     const { setup, confirmed } = r.repairSession
@@ -2117,6 +2223,15 @@ export function reportToMarkdown(r: LoopReport): string {
       // The reasons are command and git output, so none reads as Markdown.
       if (p.couldNotRun.length > 0)
         lines.push('', ...fencedText(p.couldNotRun.join('\n')), '')
+      // Records without baseArgs or baseTimeoutMs have none (ADR-0065).
+      const notFull = p.baseNotFull ?? []
+      if (notFull.length > 0)
+        lines.push(
+          `- ${p.candidateId}: the base run of ${notFull.length} file(s) is not a full run, ${p.unfinishedOnBase ?? 0} did not finish on the base within its base time limit and passed on the candidate:`,
+          '',
+          ...fencedText(notFull.join('\n')),
+          '',
+        )
     }
     lines.push('')
   }

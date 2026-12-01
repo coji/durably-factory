@@ -1,5 +1,7 @@
 # Architecture Decision Records
 
+設計を決めた経緯と、当時検討した選択肢の記録です。現在の仕様や使い方は [README](../../README.md) を参照してください。
+
 This directory contains Architecture Decision Records (ADRs) for durably-factory. ADR-0017 to ADR-0040 were written in [coji/durably](https://github.com/coji/durably) while the factory lived there as `examples/local-agent-loop`; they keep their numbers, and the issue and pull request numbers in them refer to coji/durably.
 
 ## What is an ADR?
@@ -79,3 +81,10 @@ What we considered and why we didn't do it.
 | [0058](0058-generate-before-seal.md)                            | Run generation commands before sealing             | accepted |
 | [0059](0059-reference-files-and-check-artifacts.md)             | Reference files and check artifacts                | accepted |
 | [0060](0060-code-review-off.md)                                 | Let the repository's own gate be the only reviewer | accepted |
+| [0061](0061-recheck-onto-newer-base.md)                         | Recheck a candidate on a newer base                | accepted |
+| [0062](0062-later-round-review-scope.md)                        | Later review rounds block only on the repair       | accepted |
+| [0063](0063-shared-blocking-rule.md)                            | One blocking rule for both code reviewers          | accepted |
+| [0064](0064-finish-reviews-on-failed-check.md)                  | Let a review already sent finish on a failed check | accepted |
+| [0065](0065-test-probe-base-stop-early.md)                      | Stop the test probe's base run early               | accepted |
+| [0066](0066-repair-sees-check-evidence.md)                      | Give the repair after a failed check its evidence  | accepted |
+| [0067](0067-decision-needed.md)                                 | Stop for an owner decision the implementer asks    | accepted |

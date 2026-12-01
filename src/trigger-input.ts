@@ -10,13 +10,19 @@ import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { z } from 'zod'
 
 import { defaultStateRoot } from './durably.js'
+import type { CheckFailureKind } from './engine/check-failure.js'
 import { runChild } from './engine/child.js'
 import {
   reviewIncompleteBase,
   stageStep,
   type StoredStageStep,
 } from './engine/failure-reasons.js'
-import { repoRoot } from './engine/git.js'
+import {
+  ensureMovedBranch,
+  MoveConflictError,
+  repoRoot,
+  resolveCommit,
+} from './engine/git.js'
 import { fencedText } from './engine/markdown.js'
 import { parseProviderName } from './engine/providers/index.js'
 import {
@@ -38,6 +44,12 @@ import {
   nonBlank,
   resolveTimeouts,
   reviewBlockerThresholdSchema,
+  reviewLaterRoundsSchema,
+  DEFAULT_REVIEW_LATER_ROUNDS,
+  type ReviewLaterRounds,
+  reviewOnFailedCheckSchema,
+  DEFAULT_REVIEW_ON_FAILED_CHECK,
+  type ReviewOnFailedCheck,
   selfCheckSchema,
   generateSchema,
   specMaxRoundsSchema,
@@ -51,7 +63,9 @@ import {
   promptPolicyKey,
   readPromptPolicies,
 } from './factory/prompt-policy.js'
+import { earlierBlockersOf } from './factory/prompts.js'
 import {
+  candidateArtifactsDirOf,
   checkArtifactsPathProblem,
   normalizeCheckArtifactsPath,
   stageReferences,
@@ -65,6 +79,7 @@ import {
   type FindingsRef,
   type InputFileRef,
   MAX_CONTEXT_BYTES,
+  type ParentCheckEvidence,
   type RepairParentConclusion,
   type RepoTargetConfig,
 } from './factory/target.js'
@@ -215,12 +230,20 @@ const factoryConfigSchema = z
      * a findings-json review whose likelihood × impact is below
      * `blockerThreshold` is a non-blocker, unless it is a missed requirement
      * the task, spec or confirmed context explicitly asks for; 0 adds no
-     * such rule (ADR-0040).
+     * such rule (ADR-0040). `laterRounds` decides what a code or spec
+     * review after a repair may block on: "scoped" (the default) only an
+     * earlier blocker left unfixed or a problem the repair brought, "whole"
+     * anything, as before (ADR-0062). `onFailedCheck` decides, with
+     * `parallelReview`, whether a review already sent when the check fails
+     * runs to its answer for the repair ("finish", the default) or is
+     * ended at once ("cancel", as before; ADR-0064).
      */
     review: z
       .object({
         blockerThreshold: reviewBlockerThresholdSchema.optional(),
         sessionMode: z.enum(['fresh', 'reuse-experiment']).optional(),
+        laterRounds: reviewLaterRoundsSchema.optional(),
+        onFailedCheck: reviewOnFailedCheckSchema.optional(),
       })
       .strict()
       .optional(),
@@ -623,6 +646,10 @@ async function repoSettings(
         ? { checkArtifacts: config.checkArtifacts }
         : {}),
       reviewSessionMode: config?.review?.sessionMode ?? 'fresh',
+      reviewLaterRounds:
+        config?.review?.laterRounds ?? DEFAULT_REVIEW_LATER_ROUNDS,
+      reviewOnFailedCheck:
+        config?.review?.onFailedCheck ?? DEFAULT_REVIEW_ON_FAILED_CHECK,
       reviewBlockerThreshold:
         config?.review?.blockerThreshold ?? DEFAULT_REVIEW_BLOCKER_THRESHOLD,
       baselineCheck: config?.baselineCheck ?? false,
@@ -796,6 +823,16 @@ function assembleInput(a: Record<string, string>, resolved: ResolvedTarget) {
   // config wins, then this process's environment, then the target default.
   const { checkTimeoutMs, agentTimeoutMs, agentIdleTimeoutMs } =
     resolveTimeouts(target.kind, config)
+  // A base limit at or above the check's would never cut the base side
+  // short, so it is refused here, where both are known (ADR-0065).
+  for (const [i, rule] of (config?.testProbe ?? []).entries())
+    if (
+      rule.baseTimeoutMs !== undefined &&
+      rule.baseTimeoutMs >= checkTimeoutMs
+    )
+      throw new Error(
+        `invalid factory config: testProbe[${i}].baseTimeoutMs (${rule.baseTimeoutMs}) must be below checkTimeoutMs (${checkTimeoutMs})`,
+      )
   const approve = a['approve']
   if (approve !== undefined && approve !== 'auto' && approve !== 'manual')
     throw new Error('--approve must be auto|manual')
@@ -978,7 +1015,12 @@ export async function readNotesFile(path: string): Promise<string> {
  * repair run is given.
  */
 export interface RepairFiles {
-  findings: { content: string; ref: FindingsRef }
+  findings: {
+    content: string
+    ref: FindingsRef
+    /** Built from the parent's failed check: what that check left. */
+    check?: ParentCheckEvidence
+  }
   dispositions: { content: string; ref: InputFileRef } | null
   /** Absent or null: the parent's context is inherited. */
   scope?: { content: string; ref: InputFileRef } | null
@@ -1087,6 +1129,8 @@ interface StoredRepairInput {
     references?: StoredReferences | null
     checkArtifacts?: string | null
     reviewSessionMode?: 'fresh' | 'reuse-experiment'
+    reviewLaterRounds?: ReviewLaterRounds
+    reviewOnFailedCheck?: ReviewOnFailedCheck
     reviewBlockerThreshold?: number | null
     baselineCheck?: boolean
     baselineReuse?: BaselineReuse | null
@@ -1104,6 +1148,7 @@ interface StoredOutput {
   candidate?: { id?: string; commit?: string; branch?: string } | null
   delivery?: { commit?: string | null } | null
   reviews?: { lens?: string; decision?: string; notes?: string }[]
+  decisionNeeded?: string[]
 }
 
 const refusal = (parent: RepairParent, why: string) =>
@@ -1112,10 +1157,10 @@ const refusal = (parent: RepairParent, why: string) =>
 /**
  * The parent's candidate, when the parent may be repaired: a repository run
  * that completed either approved and delivered its last candidate, or
- * verification-failed or review-cap-reached with a recorded last candidate,
- * or one that failed on a review that did not finish after its last sealed
- * candidate passed the check (ADR-0030). Anything else, a rejected run
- * included, is refused.
+ * verification-failed, review-cap-reached or decision-needed with a
+ * recorded last candidate, or one that failed on a review that did not
+ * finish after its last sealed candidate passed the check (ADR-0030,
+ * ADR-0067). Anything else, a rejected run included, is refused.
  */
 export function repairableCandidate(
   parent: RepairParent,
@@ -1152,12 +1197,13 @@ export function repairableCandidate(
     output?.conclusion === 'approved' && output.approved === true
       ? 'approved'
       : output?.conclusion === 'verification-failed' ||
-          output?.conclusion === 'review-cap-reached'
+          output?.conclusion === 'review-cap-reached' ||
+          output?.conclusion === 'decision-needed'
         ? output.conclusion
         : null
   if (!conclusion)
     throw refuse(
-      `its conclusion is ${output?.conclusion ?? 'unknown'}, not approved, verification-failed or review-cap-reached`,
+      `its conclusion is ${output?.conclusion ?? 'unknown'}, not approved, verification-failed, review-cap-reached or decision-needed`,
     )
   const commit = output?.candidate?.commit
   const branch = output?.candidate?.branch
@@ -1193,7 +1239,12 @@ export function checkFailureFindings(
   parent: RepairParent,
   steps: StoredStepRecord[],
   check: string[],
-): { content: string; ref: FindingsRef } {
+  /**
+   * The parent's candidates directory, when its check left artifacts
+   * (`checkArtifacts`): the failed candidate's copy is named from it.
+   */
+  candidatesDir: string | null = null,
+): { content: string; ref: FindingsRef; check: ParentCheckEvidence } {
   const refuse = (why: string) =>
     refusal(
       parent,
@@ -1254,7 +1305,51 @@ export function checkFailureFindings(
     ...fencedText(result.stdout),
     '',
   ].join('\n')
-  return { content, ref: { parentRun: parent.id } }
+  return {
+    content,
+    ref: { parentRun: parent.id },
+    check: {
+      failureKind: storedFailureKind(result.failureKind),
+      exitCode: typeof result.exitCode === 'number' ? result.exitCode : null,
+      log: storedLogPaths(result.log),
+      artifactsDir: candidatesDir
+        ? candidateArtifactsDirOf(join(candidatesDir, candidate.id))
+        : null,
+    },
+  }
+}
+
+/** A stored verdict's failure kind; null when absent or unknown. */
+function storedFailureKind(value: unknown): CheckFailureKind | null {
+  return value === 'timeout' ||
+    value === 'setup' ||
+    value === 'test' ||
+    value === 'unknown'
+    ? value
+    : null
+}
+
+/** A stored verdict's log paths; null when it recorded none. */
+function storedLogPaths(value: unknown): ParentCheckEvidence['log'] {
+  const log = value as {
+    stdoutPath?: unknown
+    stderrPath?: unknown
+    writeError?: unknown
+  } | null
+  if (
+    typeof log?.stdoutPath !== 'string' ||
+    log.stdoutPath === '' ||
+    typeof log.stderrPath !== 'string' ||
+    log.stderrPath === ''
+  )
+    return null
+  return {
+    stdoutPath: log.stdoutPath,
+    stderrPath: log.stderrPath,
+    ...(typeof log.writeError === 'string'
+      ? { writeError: log.writeError }
+      : {}),
+  }
 }
 
 /**
@@ -1310,6 +1405,37 @@ export function reviewFindings(parent: RepairParent): {
     output?.reviews ?? [],
     `The pinned check passed on the run's last candidate, commit ${output?.candidate?.commit}, but these reviewers still asked for changes when it stopped at its review cap.`,
   )
+}
+
+/**
+ * Findings built from a decision-needed parent's own record: the DECISION
+ * NEEDED lines its last candidate's reply left, as stored in its output,
+ * one list item each (ADR-0067). They are the implementer's words, so they
+ * stay untrusted findings; the owner's answer comes as the child's context.
+ * The text depends on the stored output alone.
+ */
+export function decisionFindings(parent: RepairParent): {
+  content: string
+  ref: FindingsRef
+} {
+  const output = parent.output as StoredOutput | null
+  const decisions = (output?.decisionNeeded ?? []).filter(
+    (line) => typeof line === 'string' && line.trim() !== '',
+  )
+  if (decisions.length === 0)
+    throw refusal(
+      parent,
+      'it recorded no DECISION NEEDED line; give the findings with --findings-file <path> instead',
+    )
+  const content = [
+    `# Decisions asked for in factory run ${parent.id}`,
+    '',
+    `The run's last candidate, commit ${output?.candidate?.commit}, was neither checked nor reviewed: its implementer stopped and asked for these owner decisions. Finish the work they held back, as the owner context decides.`,
+    '',
+    ...decisions.map((line) => `- ${line.trim().replaceAll('\n', '\n  ')}`),
+    '',
+  ].join('\n')
+  return { content, ref: { parentRun: parent.id } }
 }
 
 /**
@@ -1385,6 +1511,17 @@ export function buildRepairInput(
     conclusion,
   } = repairableCandidate(parent, setup)
   const parentInput = parent.input as StoredRepairInput
+  // The blockers of the parent's last round, when this run repairs them:
+  // its first review continues that round under "scoped" later rounds
+  // (ADR-0062). Findings-json reviews only, by their neutral names.
+  const parentBlockers =
+    conclusion === 'review-cap-reached' && 'parentRun' in files.findings.ref
+      ? earlierBlockersOf(
+          (parent.output as StoredOutput | null)?.reviews ?? [],
+          (lens) =>
+            stored.review?.[lens as ReviewSlot]?.output === 'findings-json',
+        )
+      : ''
   const t = stored.target
   const storedFiles = parentInput.target?.inputFiles ?? {}
   const dispositions = files.dispositions
@@ -1478,6 +1615,13 @@ export function buildRepairInput(
           'reviewSessionMode',
           () => parentInput.target?.reviewSessionMode ?? 'fresh',
         ) ?? 'fresh',
+      // Only as the parent's setup recorded it: a parent set up without
+      // it, by a worker from before it existed, reviewed every round whole,
+      // whatever its input says (ADR-0062).
+      reviewLaterRounds: stored.reviewLaterRounds ?? 'whole',
+      // The same for a failed check's reviews: a parent set up without it
+      // cancelled them (ADR-0064).
+      reviewOnFailedCheck: stored.reviewOnFailedCheck ?? 'cancel',
       reviewBlockerThreshold: recorded(
         stored,
         'reviewBlockerThreshold',
@@ -1539,6 +1683,12 @@ export function buildRepairInput(
       parentConclusion: conclusion,
       findings: files.findings.content,
       findingsFile: files.findings.ref,
+      ...(parentBlockers ? { parentBlockers } : {}),
+      // What the check that failed left, when the findings were built from
+      // it: the first repair is shown its logs and artifacts.
+      ...(files.findings.check && conclusion === 'verification-failed'
+        ? { parentCheck: files.findings.check }
+        : {}),
       profiles: {
         code: stored.profiles.code,
         correctness: stored.profiles.correctness,
@@ -1616,13 +1766,19 @@ export async function startableRepair(
     findings =
       conclusion === 'review-cap-reached'
         ? reviewFindings(parent)
-        : conclusion === 'review-incomplete'
-          ? incompleteReviewFindings(parent)
-          : checkFailureFindings(
-              parent,
-              steps,
-              fixed.check ?? stored.target.checkCommand,
-            )
+        : conclusion === 'decision-needed'
+          ? decisionFindings(parent)
+          : conclusion === 'review-incomplete'
+            ? incompleteReviewFindings(parent)
+            : checkFailureFindings(
+                parent,
+                steps,
+                fixed.check ?? stored.target.checkCommand,
+                stored.target.checkArtifacts
+                  ? (stored.target.candidatesDir ??
+                      join(dirname(stored.target.deliveryDir), 'candidates'))
+                  : null,
+              )
   }
   const built = buildRepairInput(
     parent,
@@ -1650,6 +1806,8 @@ export async function startableRepair(
 export async function startableRecheck(
   durably: RepairSource,
   parentId: string,
+  /** A newer base commit to move the candidate's changes onto first. */
+  onto?: string,
 ) {
   const run = await durably.getRun(parentId)
   if (!run) throw new Error(`no run ${parentId}`)
@@ -1682,30 +1840,82 @@ export async function startableRecheck(
     1,
   )
   const { repairOf, ...inherited } = built.input
+  const repo = source.setup.target.repoPath
+  const oldBase = source.setup.target.baseCommit
+  // The whole feature moves, not only a repair's last step: a repair run's
+  // base is its parent's candidate, so start from the feature base.
+  const featureStart = source.setup.target.featureBase ?? oldBase
+  await assertCandidateUnmoved(repo, source.commit, source.branch)
+  const moved = onto
+    ? await moveCandidate(parent, repo, featureStart, source.commit, onto)
+    : null
   const input = {
     ...inherited,
     // Resolved settings are inherited, without resolving requested aliases anew.
     target: {
       ...inherited.target,
-      baseRef: source.setup.target.baseCommit,
+      baseRef: moved ? moved.onto : oldBase,
+      ...(moved ? { featureBase: moved.onto } : {}),
       baselineCheck: false,
       publish: false,
     },
     recheckOf: {
       runId: parentId,
-      candidateCommit: source.commit,
-      candidateBranch: source.branch,
+      candidateCommit: moved ? moved.commit : source.commit,
+      candidateBranch: moved ? moved.branch : source.branch,
       profiles: repairOf.profiles,
+      ...(moved ? { onto: { from: featureStart, to: moved.onto } } : {}),
     },
   }
-  await assertCandidateUnmoved(
-    source.setup.target.repoPath,
-    source.commit,
-    source.branch,
-  )
+  if (moved) await assertCandidateUnmoved(repo, moved.commit, moved.branch)
   return {
     input,
-    idempotencyKey: `recheck-of-${parentId}`,
+    idempotencyKey: moved
+      ? `recheck-of-${parentId}-onto-${moved.onto}`
+      : `recheck-of-${parentId}`,
     labels: repairLabels(input),
+  }
+}
+
+/** The branch holding a candidate moved onto a newer base. */
+export function movedBranchFor(runId: string, onto: string): string {
+  return `factory/${runId}-onto-${onto.slice(0, 12)}`
+}
+
+async function moveCandidate(
+  parent: RepairParent,
+  repo: string,
+  oldBase: string,
+  candidate: string,
+  ref: string,
+): Promise<{ onto: string; commit: string; branch: string }> {
+  let onto: string
+  try {
+    onto = await resolveCommit(repo, ref)
+  } catch {
+    throw refusal(parent, `--onto ${ref} is not a commit in ${repo}`)
+  }
+  if (onto === oldBase)
+    throw refusal(
+      parent,
+      `its candidate is already on ${onto.slice(0, 12)}; recheck it without --onto`,
+    )
+  const branch = movedBranchFor(parent.id, onto)
+  try {
+    const { commit } = await ensureMovedBranch({
+      repo,
+      branch,
+      fromBase: oldBase,
+      ontoBase: onto,
+      sourceCommit: candidate,
+    })
+    return { onto, commit, branch }
+  } catch (error) {
+    if (error instanceof MoveConflictError)
+      throw refusal(
+        parent,
+        `its candidate cannot be moved onto ${onto.slice(0, 12)} automatically: the changes conflict in ${error.paths.join(', ')}`,
+      )
+    throw error
   }
 }

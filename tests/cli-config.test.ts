@@ -55,6 +55,7 @@ import {
 } from '../src/factory/prompts.js'
 import { REPAIR_OF_LABEL } from '../src/factory/repair.js'
 import type { FactorySetup, FactoryState } from '../src/factory/types.js'
+import { factoryVersion } from '../src/installation.js'
 import { createTarget } from '../src/targets/index.js'
 import {
   buildRepairInput,
@@ -202,7 +203,14 @@ type RunInput = {
     sandbox?: { network: ('code' | 'repair')[] }
     selfCheck?: string[][] | null
     generate?: string[][] | null
-    testProbe?: { glob: string; command: string[] }[] | null
+    testProbe?:
+      | {
+          glob: string
+          command: string[]
+          baseArgs?: string[]
+          baseTimeoutMs?: number
+        }[]
+      | null
     reviewBlockerThreshold?: number | null
     reviewSessionMode?: 'fresh' | 'reuse-experiment'
     name?: string
@@ -696,6 +704,10 @@ describe('status without --run', { timeout: 180000 }, () => {
       await until(
         async () => (await status(noSetup)()) === 'failed',
         'bad base fails',
+      )
+      assert.equal(
+        (await buildReport(durably, noSetup)).factoryVersion,
+        factoryVersion,
       )
       await until(
         async () => (await status(waiting)()) === 'waiting',
@@ -1263,6 +1275,7 @@ describe('archive --series', { timeout: 300000 }, () => {
         'runs',
         'fake',
         'latestAt',
+        'lastActiveAt',
         'total',
       ])
       for (const run of task.runs)
@@ -2685,6 +2698,47 @@ describe('testProbe', { timeout: 240000 }, () => {
       [{ glob: 'test/**', command: ['node', '', '{files}'] }],
       [{ glob: 'test/**', command: 'node --test {files}' }],
       [{ glob: 'test/**', command: ['node', '{files}'], shell: true }],
+      // ADR-0065: baseArgs and baseTimeoutMs.
+      [{ glob: 'test/**', command: ['node', '{files}'], baseArgs: [] }],
+      [{ glob: 'test/**', command: ['node', '{files}'], baseArgs: [''] }],
+      [
+        {
+          glob: 'test/**',
+          command: ['node', '{files}'],
+          baseArgs: ['{files}'],
+        },
+      ],
+      [
+        {
+          glob: 'test/**',
+          command: ['node', '{files}'],
+          baseArgs: ['--x={files}'],
+        },
+      ],
+      [{ glob: 'test/**', command: ['node', '{files}'], baseArgs: '--bail=1' }],
+      [
+        {
+          glob: 'test/**',
+          command: ['node', '{files}'],
+          baseArgs: Array.from({ length: 21 }, () => '-x'),
+        },
+      ],
+      [
+        {
+          glob: 'test/**',
+          command: ['node', '{files}'],
+          baseArgs: ['x'.repeat(201)],
+        },
+      ],
+      [{ glob: 'test/**', command: ['node', '{files}'], baseTimeoutMs: 0 }],
+      [{ glob: 'test/**', command: ['node', '{files}'], baseTimeoutMs: 1.5 }],
+      [
+        {
+          glob: 'test/**',
+          command: ['node', '{files}'],
+          baseTimeoutMs: '1000',
+        },
+      ],
     ]) {
       const box = await sandbox({ check: CHECK, testProbe })
       await rejected(
@@ -2693,6 +2747,48 @@ describe('testProbe', { timeout: 240000 }, () => {
         /invalid factory config[\s\S]*testProbe/,
       )
     }
+  })
+
+  it('stores baseArgs and baseTimeoutMs, and refuses a base limit that is not below checkTimeoutMs', async () => {
+    const CUT = [
+      {
+        glob: 'test/**/*.test.js',
+        command: ['node', '--test', '{files}'],
+        baseArgs: ['--test-reporter=dot'],
+        baseTimeoutMs: 60000,
+      },
+    ]
+    const box = await sandbox({
+      check: CHECK,
+      testProbe: CUT,
+      checkTimeoutMs: 60001,
+    })
+    const input = await inputOf(
+      box,
+      await trigger(box, ['--repo', box.repo, '--task', 'x']),
+    )
+    assert.deepEqual(input.target.testProbe, CUT)
+    for (const checkTimeoutMs of [60000, 30000]) {
+      const at = await sandbox({ check: CHECK, testProbe: CUT, checkTimeoutMs })
+      await rejected(
+        at,
+        ['--repo', at.repo, '--task', 'x'],
+        new RegExp(
+          `invalid factory config: testProbe\\[0\\]\\.baseTimeoutMs \\(60000\\) must be below checkTimeoutMs \\(${checkTimeoutMs}\\)`,
+        ),
+      )
+    }
+    // `retrigger --reload-config` checks it against the reloaded limit too.
+    await writeFile(
+      join(box.repo, 'factory.json'),
+      JSON.stringify({ check: CHECK, testProbe: CUT, checkTimeoutMs: 60000 }),
+    )
+    await assert.rejects(
+      reloadTriggerInput(
+        input as unknown as Parameters<typeof reloadTriggerInput>[0],
+      ),
+      /baseTimeoutMs \(60000\) must be below checkTimeoutMs \(60000\)/,
+    )
   })
 
   it('keeps the entries fixed at trigger for the worker, and gives them to a repair run whatever factory.json says now', async () => {
@@ -2867,6 +2963,8 @@ describe('review.blockerThreshold', { timeout: 240000 }, () => {
         /- review blocker threshold: 9 \(reached no review: no findings-json code review is recorded\)$/m,
       )
       assert.doesNotMatch(markdown, /is below it is a non-blocker/)
+      assert.equal(report.reviewLaterRounds, 'scoped')
+      assert.match(markdown, /^- later review rounds: scoped \(/m)
       assert.match(reportToJson(report), /"reviewBlockerThreshold": 9/)
     } finally {
       await durably.stop()
@@ -2876,6 +2974,11 @@ describe('review.blockerThreshold', { timeout: 240000 }, () => {
     assert.deepEqual(
       setups.map((s) => s.reviewBlockerThreshold),
       [5, 9],
+    )
+    // New runs review later rounds scoped by default (ADR-0062).
+    assert.deepEqual(
+      setups.map((s) => s.reviewLaterRounds),
+      ['scoped', 'scoped'],
     )
     assert.notEqual(setups[0]?.configVersion, setups[1]?.configVersion)
     // A repair run takes the parent's value, not the edited file's.
@@ -2963,6 +3066,319 @@ describe('review.blockerThreshold', { timeout: 240000 }, () => {
     // A setup from before it existed falls back to the parent's input.
     assert.equal(repair(parent(3), setup), 3)
     assert.equal(repair(parent(), setup), null)
+  })
+})
+
+describe('review.laterRounds', { timeout: 240000 }, () => {
+  const laterRoundsOf = async (box: Sandbox) =>
+    (
+      (
+        await inputOf(
+          box,
+          await trigger(box, ['--repo', box.repo, '--task', 'x']),
+        )
+      ).target as { reviewLaterRounds?: unknown }
+    ).reviewLaterRounds
+
+  it('fixes "scoped" when left out, takes "whole", and refuses anything else before the run exists', async () => {
+    assert.equal(await laterRoundsOf(await sandbox({ check: CHECK })), 'scoped')
+    assert.equal(
+      await laterRoundsOf(
+        await sandbox({ check: CHECK, review: { laterRounds: 'whole' } }),
+      ),
+      'whole',
+    )
+    for (const review of [
+      '{ "laterRounds": "all" }',
+      '{ "laterRounds": null }',
+      '{ "laterRounds": true }',
+    ]) {
+      const box = await sandbox()
+      await writeFile(
+        join(box.repo, 'factory.json'),
+        `{ "check": ${JSON.stringify(CHECK)}, "review": ${review} }`,
+      )
+      await rejected(
+        box,
+        ['--repo', box.repo, '--task', 'x'],
+        /invalid factory config[\s\S]*review/,
+      )
+    }
+  })
+
+  it('gives a repair run its parent\'s value, and "whole" to a parent set up before it existed', () => {
+    const commit = 'a'.repeat(40)
+    const profile = (role: string) => ({
+      id: `fake:provider-default:provider-default:${role}`,
+      provider: 'fake',
+      requestedModel: null,
+      requestedEffort: null,
+      effectiveModel: null,
+      effectiveEffort: null,
+    })
+    const parent = (reviewLaterRounds?: 'scoped' | 'whole') => ({
+      id: 'p',
+      status: 'completed',
+      input: {
+        provider: 'fake',
+        target: {
+          kind: 'repo',
+          ...(reviewLaterRounds === undefined ? {} : { reviewLaterRounds }),
+        },
+      },
+      output: {
+        approved: true,
+        conclusion: 'approved',
+        candidate: { commit, branch: 'factory/p' },
+        delivery: { commit },
+      },
+    })
+    const setup = {
+      contextMode: 'reuse',
+      maxIterations: 1,
+      agentTimeoutMs: 600000,
+      autoApprove: true,
+      profiles: {
+        code: profile('code'),
+        correctness: profile('correctness'),
+        'edge-cases': profile('edge-cases'),
+      },
+      target: {
+        kind: 'repo',
+        repoPath: '/repo',
+        task: 'task',
+        spec: null,
+        dispositions: null,
+        issue: null,
+        checkCommand: ['true'],
+        setupCommand: null,
+        checkTimeoutMs: 120000,
+        publish: false,
+      },
+    }
+    const files = {
+      findings: { content: 'FINDING\n', ref: { path: '/f.md' } },
+      dispositions: null,
+    }
+    const repair = (p: ReturnType<typeof parent>, s: object) =>
+      (
+        buildRepairInput(p, s, files).input.target as {
+          reviewLaterRounds?: unknown
+        }
+      ).reviewLaterRounds
+    assert.equal(
+      repair(parent('scoped'), { ...setup, reviewLaterRounds: 'scoped' }),
+      'scoped',
+    )
+    assert.equal(
+      repair(parent('whole'), { ...setup, reviewLaterRounds: 'whole' }),
+      'whole',
+    )
+    // Set up before it existed: "whole", never the trigger default, even
+    // when the parent's input asked for "scoped" (an older worker).
+    assert.equal(repair(parent(), setup), 'whole')
+    assert.equal(repair(parent('scoped'), setup), 'whole')
+  })
+
+  it('hands a repair of a review-cap-reached parent its findings-json blockers, by neutral name, and nothing else', () => {
+    const commit = 'a'.repeat(40)
+    const profile = (role: string) => ({
+      id: `fake:provider-default:provider-default:${role}`,
+      provider: 'fake',
+      requestedModel: null,
+      requestedEffort: null,
+      effectiveModel: null,
+      effectiveEffort: null,
+    })
+    const parent = {
+      id: 'p',
+      status: 'completed',
+      input: { provider: 'fake', target: { kind: 'repo' } },
+      output: {
+        approved: false,
+        conclusion: 'review-cap-reached',
+        candidate: { commit, branch: 'factory/p' },
+        reviews: [
+          {
+            lens: 'correctness',
+            decision: 'needsChanges',
+            notes: '- [a.js:1] totals — fix',
+          },
+          {
+            lens: 'edge-cases',
+            decision: 'needsChanges',
+            notes: 'verdict notes with advice',
+          },
+        ],
+      },
+    }
+    const setup = (review: Record<string, unknown>) => ({
+      contextMode: 'reuse',
+      maxIterations: 1,
+      agentTimeoutMs: 600000,
+      autoApprove: true,
+      reviewLaterRounds: 'scoped',
+      review,
+      profiles: {
+        code: profile('code'),
+        correctness: profile('correctness'),
+        'edge-cases': profile('edge-cases'),
+      },
+      target: {
+        kind: 'repo',
+        repoPath: '/repo',
+        task: 'task',
+        spec: null,
+        dispositions: null,
+        issue: null,
+        checkCommand: ['true'],
+        setupCommand: null,
+        checkTimeoutMs: 120000,
+        publish: false,
+      },
+    })
+    const findingsJson = {
+      command: null,
+      context: 'prompt',
+      output: 'findings-json',
+    }
+    const built = (review: Record<string, unknown>, ref: object) =>
+      (
+        buildRepairInput(parent, setup(review), {
+          findings: { content: 'FINDING\n', ref },
+          dispositions: null,
+        } as Parameters<typeof buildRepairInput>[2]).input.repairOf as {
+          parentBlockers?: string
+        }
+      ).parentBlockers
+    assert.equal(
+      built({ correctness: findingsJson }, { parentRun: 'p' }),
+      'review-a:\n- [a.js:1] totals — fix',
+    )
+    // Verdict reviews only: no list of blockers to continue from.
+    assert.equal(built({}, { parentRun: 'p' }), undefined)
+    // Findings given in a file: the repair is not of the parent's blockers.
+    assert.equal(
+      built({ correctness: findingsJson }, { path: '/f.md' }),
+      undefined,
+    )
+  })
+})
+
+describe('review.onFailedCheck', { timeout: 240000 }, () => {
+  const onFailedCheckOf = async (box: Sandbox) =>
+    (
+      (
+        await inputOf(
+          box,
+          await trigger(box, ['--repo', box.repo, '--task', 'x']),
+        )
+      ).target as { reviewOnFailedCheck?: unknown }
+    ).reviewOnFailedCheck
+
+  it('fixes "finish" when left out, takes "cancel", and refuses anything else before the run exists', async () => {
+    assert.equal(
+      await onFailedCheckOf(await sandbox({ check: CHECK })),
+      'finish',
+    )
+    assert.equal(
+      await onFailedCheckOf(
+        await sandbox({ check: CHECK, review: { onFailedCheck: 'cancel' } }),
+      ),
+      'cancel',
+    )
+    for (const review of [
+      '{ "onFailedCheck": "keep" }',
+      '{ "onFailedCheck": null }',
+      '{ "onFailedCheck": true }',
+    ]) {
+      const box = await sandbox()
+      await writeFile(
+        join(box.repo, 'factory.json'),
+        `{ "check": ${JSON.stringify(CHECK)}, "review": ${review} }`,
+      )
+      await rejected(
+        box,
+        ['--repo', box.repo, '--task', 'x'],
+        /invalid factory config[\s\S]*review/,
+      )
+    }
+  })
+
+  it('gives a repair run its parent\'s value, and "cancel" to a parent set up before it existed', () => {
+    const commit = 'a'.repeat(40)
+    const profile = (role: string) => ({
+      id: `fake:provider-default:provider-default:${role}`,
+      provider: 'fake',
+      requestedModel: null,
+      requestedEffort: null,
+      effectiveModel: null,
+      effectiveEffort: null,
+    })
+    const parent = (reviewOnFailedCheck?: 'finish' | 'cancel') => ({
+      id: 'p',
+      status: 'completed',
+      input: {
+        provider: 'fake',
+        target: {
+          kind: 'repo',
+          parallelReview: true,
+          ...(reviewOnFailedCheck === undefined ? {} : { reviewOnFailedCheck }),
+        },
+      },
+      output: {
+        approved: true,
+        conclusion: 'approved',
+        candidate: { commit, branch: 'factory/p' },
+        delivery: { commit },
+      },
+    })
+    const setup = {
+      contextMode: 'reuse',
+      maxIterations: 1,
+      agentTimeoutMs: 600000,
+      autoApprove: true,
+      parallelReview: true,
+      profiles: {
+        code: profile('code'),
+        correctness: profile('correctness'),
+        'edge-cases': profile('edge-cases'),
+      },
+      target: {
+        kind: 'repo',
+        repoPath: '/repo',
+        task: 'task',
+        spec: null,
+        dispositions: null,
+        issue: null,
+        checkCommand: ['true'],
+        setupCommand: null,
+        checkTimeoutMs: 120000,
+        publish: false,
+      },
+    }
+    const files = {
+      findings: { content: 'FINDING\n', ref: { path: '/f.md' } },
+      dispositions: null,
+    }
+    const repair = (p: ReturnType<typeof parent>, s: object) =>
+      (
+        buildRepairInput(p, s, files).input.target as {
+          reviewOnFailedCheck?: unknown
+        }
+      ).reviewOnFailedCheck
+    assert.equal(
+      repair(parent('finish'), { ...setup, reviewOnFailedCheck: 'finish' }),
+      'finish',
+    )
+    assert.equal(
+      repair(parent('cancel'), { ...setup, reviewOnFailedCheck: 'cancel' }),
+      'cancel',
+    )
+    // Set up before it existed: "cancel", never the trigger default, even
+    // when the parent's input asked for "finish" (an older worker).
+    assert.equal(repair(parent(), setup), 'cancel')
+    assert.equal(repair(parent('finish'), setup), 'cancel')
   })
 })
 
@@ -3557,7 +3973,7 @@ describe('repair', { timeout: 240000 }, () => {
       )
   })
 
-  it('refuses every parent that is not an approved, delivered, verification-failed, review-cap-reached or review-incomplete repository run', () => {
+  it('refuses every parent that is not an approved, delivered, verification-failed, review-cap-reached, decision-needed or review-incomplete repository run', () => {
     const commit = 'c'.repeat(40)
     const setup = {
       target: { kind: 'repo' },
@@ -3626,6 +4042,16 @@ describe('repair', { timeout: 240000 }, () => {
         ),
       /no candidate commit/,
     )
+    // And a run that stopped on an owner decision before its check (ADR-0067).
+    const decision = {
+      ...stopped,
+      output: { ...stopped.output, conclusion: 'decision-needed' },
+    }
+    assert.equal(repairableCandidate(decision, setup).commit, commit)
+    assert.equal(
+      repairableCandidate(decision, setup).conclusion,
+      'decision-needed',
+    )
     const cases: [string, Partial<typeof good>, RegExp][] = [
       ['pending', { status: 'pending' }, /it is pending, not completed/],
       ['leased', { status: 'leased' }, /it is leased, not completed/],
@@ -3655,7 +4081,7 @@ describe('repair', { timeout: 240000 }, () => {
           },
         },
         new RegExp(
-          `its conclusion is ${conclusion}, not approved, verification-failed or review-cap-reached`,
+          `its conclusion is ${conclusion}, not approved, verification-failed, review-cap-reached or decision-needed`,
         ),
       ])
     for (const status of [

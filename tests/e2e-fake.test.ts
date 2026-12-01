@@ -3389,7 +3389,9 @@ describe('verification and review side by side', { timeout: 300000 }, () => {
       )
       assert.equal(repairs.length, 1)
       const repairPrompt = repairs[0]?.input ?? ''
-      const failure = repairPrompt.indexOf('- acceptance: ')
+      const failure = repairPrompt.indexOf(
+        'CHECK FAILURE (the pinned check failed',
+      )
       const fence = repairPrompt.indexOf(
         '<<<UNTRUSTED FAILED_CANDIDATE_REVIEWS ',
       )
@@ -3495,8 +3497,105 @@ describe('verification and review side by side', { timeout: 300000 }, () => {
     }
   })
 
-  it('hands the repair a review that answered before the check failed, and none that was cancelled', async () => {
-    const home = await mkdtemp(join(tmpdir(), 'e2e-parallel-mixed-'))
+  for (const onFailedCheck of [undefined, 'cancel'] as const)
+    it(`hands the repair a review that answered before the check failed, and none that was cancelled${onFailedCheck ? ' under "cancel"' : ' on a run stored before the choice'}`, async () => {
+      const home = await mkdtemp(join(tmpdir(), 'e2e-parallel-mixed-'))
+      const dir = join(home, '.local', 'state', 'durably-factory')
+      const repo = await slowCheckRepo(home)
+      delete process.env.FAKE_FAIL_FIRST
+      delete process.env.FAKE_REVIEW_SEQUENCE
+      // The edge-case reviewer is still running when the check fails.
+      process.env.FAKE_REVIEW_SLOW_MS = '6000'
+      const durably = createAgentDurably({ stateRoot: dir })
+      await durably.migrate()
+      const recording = recordFakeReviewCalls()
+      try {
+        const id = (
+          await durably.jobs.agentLoop.trigger({
+            provider: 'fake',
+            profiles: { code: fake, correctness: fake, 'edge-cases': fake },
+            target: {
+              kind: 'repo' as const,
+              repoPath: repo,
+              baseRef: 'HEAD',
+              task: 'Fix add() so decimal inputs are not truncated.',
+              spec: null,
+              dispositions: null,
+              inputFiles: { task: null, spec: null, dispositions: null },
+              issue: null,
+              checkCommand: ['node', 'check.mjs', 'one'],
+              setupCommand: null,
+              publish: false,
+              parallelReview: true,
+              ...(onFailedCheck ? { reviewOnFailedCheck: onFailedCheck } : {}),
+            },
+            maxIterations: 2,
+            context: 'reuse',
+            fakeScenario: {
+              failIterations: 1,
+              reviewNotes: ['ANSWERED-NOTE', 'CANCELLED-NOTE'],
+            },
+          })
+        ).id
+        await durably.init()
+        await waitFor(
+          async () =>
+            ['completed', 'failed'].includes(
+              (await durably.getRun(id))?.status ?? '',
+            ),
+          120000,
+          'the mixed run settles',
+        )
+        const output = (await durably.getRun(id))?.output as {
+          conclusion: string
+          reviewRounds: number
+        }
+        assert.equal(output.conclusion, 'approved')
+        assert.equal(output.reviewRounds, 1)
+        const report = await buildReport(durably, id)
+        // A round with a review still running when the check failed is
+        // cancelled as a whole; its answered review is still handed on.
+        assert.deepEqual(
+          report.reviewRounds.map((r) => r.status),
+          ['cancelled', 'completed'],
+        )
+        assert.deepEqual(
+          report.reviewRounds[0]?.reviews.map((r) => [r.lens, r.status]),
+          [
+            ['review-a', 'discarded'],
+            ['review-b', 'cancelled'],
+          ],
+        )
+        const setup = (await durably.storage.getCompletedStep(id, 'setup'))
+          ?.output as {
+          target: { workdir: string }
+          reviewOnFailedCheck?: string
+        }
+        // A target stored without the choice is set up to cancel.
+        assert.equal(setup.reviewOnFailedCheck, 'cancel')
+        assert.equal(report.reviewOnFailedCheck, 'cancel')
+        const repairs = recording.calls.filter(
+          (c) => c.role === 'repair' && c.workdir === setup.target.workdir,
+        )
+        assert.equal(repairs.length, 1)
+        const prompt = repairs[0]?.input ?? ''
+        assert.ok(
+          prompt.indexOf('- acceptance: ') <
+            prompt.indexOf('<<<UNTRUSTED FAILED_CANDIDATE_REVIEWS '),
+        )
+        assert.match(prompt, /correctness: pass\nANSWERED-NOTE/)
+        assert.doesNotMatch(prompt, /edge-cases|CANCELLED-NOTE/)
+      } finally {
+        delete process.env.FAKE_REVIEW_SLOW_MS
+        recording.stop()
+        await durably.stop()
+        await durably.db.destroy()
+        await rm(home, { recursive: true, force: true })
+      }
+    })
+
+  it('lets a review still running when the check fails finish under "finish", and hands its findings to the repair', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'e2e-parallel-finish-'))
     const dir = join(home, '.local', 'state', 'durably-factory')
     const repo = await slowCheckRepo(home)
     delete process.env.FAKE_FAIL_FIRST
@@ -3524,12 +3623,13 @@ describe('verification and review side by side', { timeout: 300000 }, () => {
             setupCommand: null,
             publish: false,
             parallelReview: true,
+            reviewOnFailedCheck: 'finish',
           },
           maxIterations: 2,
           context: 'reuse',
           fakeScenario: {
             failIterations: 1,
-            reviewNotes: ['ANSWERED-NOTE', 'CANCELLED-NOTE'],
+            reviewNotes: ['ANSWERED-NOTE', 'RUNNING-NOTE'],
           },
         })
       ).id
@@ -3540,41 +3640,52 @@ describe('verification and review side by side', { timeout: 300000 }, () => {
             (await durably.getRun(id))?.status ?? '',
           ),
         120000,
-        'the mixed run settles',
+        'the finishing run settles',
       )
       const output = (await durably.getRun(id))?.output as {
         conclusion: string
         reviewRounds: number
       }
       assert.equal(output.conclusion, 'approved')
+      // The round beside the failed check is still not counted.
       assert.equal(output.reviewRounds, 1)
       const report = await buildReport(durably, id)
-      // A round with a review still running when the check failed is
-      // cancelled as a whole; its answered review is still handed on.
       assert.deepEqual(
-        report.reviewRounds.map((r) => r.status),
-        ['cancelled', 'completed'],
+        report.reviewRounds.map((r) => [r.status, r.reason]),
+        [
+          ['discarded', 'verify-failed'],
+          ['completed', null],
+        ],
       )
       assert.deepEqual(
         report.reviewRounds[0]?.reviews.map((r) => [r.lens, r.status]),
         [
           ['review-a', 'discarded'],
-          ['review-b', 'cancelled'],
+          ['review-b', 'discarded'],
         ],
       )
+      assert.equal(report.reviewOnFailedCheck, 'finish')
+      assert.match(
+        reportToMarkdown(report),
+        /^- reviews on a failed check: finish \(/m,
+      )
       const setup = (await durably.storage.getCompletedStep(id, 'setup'))
-        ?.output as { target: { workdir: string } }
+        ?.output as {
+        target: { workdir: string }
+        reviewOnFailedCheck?: string
+      }
+      assert.equal(setup.reviewOnFailedCheck, 'finish')
       const repairs = recording.calls.filter(
         (c) => c.role === 'repair' && c.workdir === setup.target.workdir,
       )
       assert.equal(repairs.length, 1)
       const prompt = repairs[0]?.input ?? ''
-      assert.ok(
-        prompt.indexOf('- acceptance: ') <
-          prompt.indexOf('<<<UNTRUSTED FAILED_CANDIDATE_REVIEWS '),
-      )
-      assert.match(prompt, /correctness: pass\nANSWERED-NOTE/)
-      assert.doesNotMatch(prompt, /edge-cases|CANCELLED-NOTE/)
+      const fence = prompt.indexOf('<<<UNTRUSTED FAILED_CANDIDATE_REVIEWS ')
+      const failure = prompt.indexOf('CHECK FAILURE (the pinned check failed')
+      assert.ok(failure >= 0 && failure < fence, prompt)
+      const block = prompt.slice(fence)
+      assert.match(block, /correctness: pass\nANSWERED-NOTE/)
+      assert.match(block, /edge-cases: pass\nRUNNING-NOTE/)
     } finally {
       delete process.env.FAKE_REVIEW_SLOW_MS
       recording.stop()
@@ -4109,7 +4220,12 @@ describe('the test probe', { timeout: 300000 }, () => {
     const start = (args: {
       setupCommand?: string[]
       parallelReview?: boolean
-      testProbe?: { glob: string; command: string[] }[]
+      testProbe?: {
+        glob: string
+        command: string[]
+        baseArgs?: string[]
+        baseTimeoutMs?: number
+      }[]
       changes: Record<string, string>
     }) =>
       durably.jobs.agentLoop.trigger({
@@ -4172,8 +4288,33 @@ describe('the test probe', { timeout: 300000 }, () => {
       const plain = await start({
         changes: { 'test/decimal.test.js': DECIMAL_TEST },
       })
+      // ADR-0065: arguments that only the base gets, and a base that stops
+      // at its own limit while the candidate runs to its end.
+      const argvOf =
+        "console.log('ARGV ' + process.argv.slice(1).join(' ')); process.exit(process.argv.includes('--stop-early') ? 1 : 0)"
+      const stopped = await start({
+        testProbe: [
+          {
+            glob: 'bail/**',
+            command: ['node', '-e', argvOf, '{files}'],
+            baseArgs: ['--stop-early'],
+          },
+          {
+            glob: 'slow/**',
+            command: [
+              'node',
+              '-e',
+              // sleep-ok(work): a slow test, stopped on the base at its limit
+              "if (process.cwd().endsWith('base-work')) setTimeout(() => {}, 60000)",
+              '{files}',
+            ],
+            baseTimeoutMs: 1500,
+          },
+        ],
+        changes: { 'bail/case.txt': 'x\n', 'slow/case.txt': 'x\n' },
+      })
       await durably.init()
-      for (const run of [all, noBase, plain])
+      for (const run of [all, noBase, plain, stopped])
         await waitFor(
           async () =>
             ['completed', 'failed'].includes(
@@ -4251,6 +4392,41 @@ describe('the test probe', { timeout: 300000 }, () => {
       }
       for (const call of callsOf(plain.id))
         assert.ok(!(call.input ?? '').includes('Stage result test-probe'))
+      // Without baseArgs or baseTimeoutMs nothing says a base run was cut.
+      for (const call of [...reviewed, ...callsOf(noBase.id)]) {
+        assert.ok(!block(call.input ?? '').includes('Not full base runs'))
+        assert.ok(!block(call.input ?? '').includes('base time limit'))
+      }
+      const cut = callsOf(stopped.id)
+      assert.equal(cut.length, 2)
+      for (const call of cut) {
+        const text = block(call.input ?? '')
+        assert.match(
+          text,
+          /Not full base runs: 1 file\(s\) ran on the base with a rule's baseArgs added, set to stop the base run early, such as at its first failure, and 1 file\(s\) were stopped on the base at a rule's base time limit \(baseTimeoutMs\)\./,
+        )
+        assert.match(
+          text,
+          /## bail\/case\.txt: failed on the base, passed on the candidate/,
+        )
+        assert.match(
+          text,
+          /base command: node -e .* \.\/bail\/case\.txt --stop-early\n/,
+        )
+        // The candidate side never gets them.
+        assert.match(
+          text,
+          /candidate output:\n[`~]+\nARGV \.\/bail\/case\.txt\n/,
+        )
+        assert.match(
+          text,
+          /## slow\/case\.txt: did not finish on the base within its base time limit, passed on the candidate/,
+        )
+        assert.match(
+          text,
+          /base: stopped after .* of 1\.5s; it neither passed nor failed on the base/,
+        )
+      }
 
       // The report reads the stored step, per candidate.
       const report = await buildReport(durably, all.id)
@@ -4276,6 +4452,24 @@ describe('the test probe', { timeout: 300000 }, () => {
       assert.match(
         noBaseReport.testProbes?.[0]?.couldNotRun[0] ?? '',
         /^test\/decimal\.test\.js \(base\): the base worktree could not be set up/,
+      )
+      // Neither field: no base run is reported as cut short.
+      assert.equal(probe?.unfinishedOnBase, 0)
+      assert.deepEqual(probe?.baseNotFull, [])
+      assert.ok(!markdown.includes('is not a full run'))
+      const stoppedReport = await buildReport(durably, stopped.id)
+      const cutProbe = stoppedReport.testProbes?.[0]
+      assert.equal(cutProbe?.failedOnBase, 1)
+      assert.equal(cutProbe?.unfinishedOnBase, 1)
+      // A base stopped at its limit did run: it is not "could not run".
+      assert.deepEqual(cutProbe?.couldNotRun, [])
+      assert.deepEqual(cutProbe?.baseNotFull, [
+        'bail/case.txt (base): ran with baseArgs appended (--stop-early), which may stop it at its first failure',
+        'slow/case.txt (base): stopped at its base time limit of 1.5s (baseTimeoutMs)',
+      ])
+      assert.match(
+        reportToMarkdown(stoppedReport),
+        /- candidate-1-[0-9a-f]+: 2 test file\(s\), 1 failed on the base and passed on the candidate, 0 side\(s\) could not run, [^\n]*\n- candidate-1-[0-9a-f]+: the base run of 2 file\(s\) is not a full run, 1 did not finish on the base within its base time limit and passed on the candidate:\n\n[`~]+\nbail\/case\.txt \(base\): ran with baseArgs/,
       )
       const plainReport = await buildReport(durably, plain.id)
       assert.deepEqual(plainReport.testProbes, [])

@@ -4,7 +4,7 @@
  * - Listens on 127.0.0.1 only. The API answers only to a loopback Host
  *   header, so a page on another origin cannot read runs through DNS
  *   rebinding.
- * - Opens the fixed state root's existing database lazily: until a worker or
+ * - Opens the selected state root's existing database lazily: until a worker or
  *   `trigger` creates it, every view is empty and nothing is created. It is
  *   migrated before the first write, as the CLI does; `init()` is never
  *   called, so no worker starts and the worker lock is never taken.
@@ -23,16 +23,15 @@
 import { execFile } from 'node:child_process'
 import { randomBytes, timingSafeEqual } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { open, realpath } from 'node:fs/promises'
+import { open, readdir, readFile, realpath } from 'node:fs/promises'
 import {
   createServer,
   type IncomingMessage,
   type ServerResponse,
 } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { dirname, join, resolve, sep } from 'node:path'
+import { extname, join, resolve, sep } from 'node:path'
 import type { Duplex } from 'node:stream'
-import { fileURLToPath } from 'node:url'
 
 import type { Run } from '@coji/durably'
 
@@ -76,6 +75,17 @@ import {
   FACTORY_COMMAND,
   type CheckLogFile,
 } from '../engine/failure-reasons.js'
+import {
+  FLOW_LANES,
+  flowOf,
+  laneOf,
+  runLanes,
+  runWaits,
+  type Flow,
+  type FlowLane,
+  type RunLane,
+  type RunWait,
+} from '../engine/flow.js'
 import { formatCount } from '../engine/format.js'
 import {
   NOT_SENT,
@@ -105,6 +115,8 @@ import {
   diagnose,
   diagnoseRun,
   groupTasks,
+  oldStopIds,
+  RECENT_STOP_DAYS,
   needsHuman,
   taskRoots,
   taskRunIds,
@@ -117,6 +129,7 @@ import { TERMINAL_STATUSES } from '../engine/terminal.js'
 import { runRootOf } from '../factory/layout.js'
 import { reviewerId, reviewSlot } from '../factory/reviewers.js'
 import { BASELINE_STEP } from '../factory/types.js'
+import { isSourceCheckout, packageRoot } from '../installation.js'
 import {
   COMMON,
   PIPELINE_WORDS,
@@ -126,8 +139,6 @@ import {
   TRACE_WORDS,
 } from './glossary.js'
 import { lensName, roleName, stageName, stepPartName } from './labels.js'
-
-const packageRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 
 /** A linked run by its name, for the links between repair runs. */
 export interface RunRef {
@@ -201,6 +212,69 @@ export interface RepoScope {
   repo: string | null
 }
 
+/**
+ * One lane of the factory's floor: the open tasks whose shown run stands in
+ * one of its stages now. The lanes never change, so a count moves and a
+ * column does not.
+ */
+export interface FloorLane {
+  lane: FloorLaneName
+  /** A worker is on it. */
+  running: number
+  /** A person decides next. */
+  waiting: number
+  /** Neither: waiting for a worker, or between steps. */
+  queued: number
+  /** The longest a running task has been in its current step, if any. */
+  longestStepMs: number | null
+  /** The open tasks here, by their shown run's id. */
+  runIds: string[]
+}
+
+export const FLOOR_LANES = FLOW_LANES
+export type FloorLaneName = FlowLane
+
+/**
+ * The open and deciding tasks by the lane their shown run stands in, from
+ * its stepper: the stage it runs in, waits on a person in, or is at.
+ */
+export function floorOf(rows: RunRow[], tasks: Task[]): FloorLane[] {
+  const byId = new Map(rows.map((r) => [r.id, r]))
+  const lanes = new Map<FloorLaneName, FloorLane>(
+    FLOOR_LANES.map((lane) => [
+      lane,
+      {
+        lane,
+        running: 0,
+        waiting: 0,
+        queued: 0,
+        longestStepMs: null,
+        runIds: [],
+      },
+    ]),
+  )
+  for (const task of tasks) {
+    if (task.attention !== 'active' && task.attention !== 'decision') continue
+    const row = byId.get(task.representative)
+    if (!row) continue
+    const at = row.pipeline.stages.find(
+      (s) =>
+        s.state === 'running' || s.state === 'waiting' || s.state === 'current',
+    )
+    const lane = lanes.get(laneOf(at?.stage ?? 'setup'))
+    if (!lane) continue
+    lane.runIds.push(row.id)
+    if (at?.state === 'running') {
+      lane.running++
+      const ms = row.live?.stageMs ?? null
+      if (ms !== null)
+        lane.longestStepMs = Math.max(lane.longestStepMs ?? 0, ms)
+    } else if (at?.state === 'waiting') lane.waiting++
+    else lane.queued++
+  }
+  return [...lanes.values()]
+}
+
 export interface RunsResponse extends RepoScope {
   db: string
   /** False until a worker or `trigger` creates the database. */
@@ -213,6 +287,12 @@ export interface RunsResponse extends RepoScope {
    * what `factory status --format json` prints as its `tasks`.
    */
   tasks: Task[]
+  /** The open tasks by lane; see `floorOf`. */
+  floor: FloorLane[]
+  /** Stopped tasks older than `RECENT_STOP_DAYS`; see `oldStopIds`. */
+  oldStops: string[]
+  /** `RECENT_STOP_DAYS`, for the words that name the split. */
+  recentStopDays: number
 }
 
 export interface RunDetailResponse {
@@ -251,6 +331,10 @@ export interface RunDetailResponse {
   baselineSource: RunRef | null
   /** The run as a span tree on one time axis, as of `now`. */
   trace: Trace
+  /** The run's time and cost by lane, so far. See `runLanes`. */
+  lanes: RunLane[]
+  /** The run's waits and the time between steps; see `runWaits`. */
+  waits: RunWait[]
   /** Exactly what `report --run <id> --format json` prints. */
   report: LoopReport
 }
@@ -262,6 +346,14 @@ export interface RunDetailResponse {
  * repository's tasks when narrowed to it.
  */
 export type TrendResponse = Trend & RepoScope
+
+/**
+ * The finished tasks of the last 30 days as a production line reads them:
+ * weekly throughput, lead times with their control limits, where the time
+ * went and why tasks stopped; see `flowOf`. Fake tasks count only when asked
+ * for (`?fake=1`).
+ */
+export type FlowResponse = Flow & RepoScope & { now: string }
 
 export interface CompareResponse extends RepoScope {
   /** Finished runs, newest first, in the order given to `compareReports`. */
@@ -1144,7 +1236,8 @@ export function deriveTrace(input: TraceInput): Trace {
   const failedRun =
     run.status === 'failed' ||
     input.conclusion === 'verification-failed' ||
-    input.conclusion === 'review-cap-reached'
+    input.conclusion === 'review-cap-reached' ||
+    input.conclusion === 'decision-needed'
 
   type Timed = {
     start: number | null
@@ -1869,8 +1962,7 @@ function idOf(raw: string): string {
 }
 
 /** The API, without a listening socket. */
-function createUiApi() {
-  const stateRoot = defaultStateRoot()
+function createUiApi(stateRoot: string) {
   let durably: AgentLoopDurably | null = null
   // Opened on first use after the file appears, then kept. Nothing is
   // created before a worker or `trigger` creates the database.
@@ -1889,7 +1981,17 @@ function createUiApi() {
       now: new Date(now).toISOString(),
     }
     const db = source()
-    if (!db) return { ...base, ...NO_SCOPE, exists: false, runs: [], tasks: [] }
+    if (!db)
+      return {
+        ...base,
+        ...NO_SCOPE,
+        exists: false,
+        runs: [],
+        tasks: [],
+        floor: floorOf([], []),
+        oldStops: [],
+        recentStopDays: RECENT_STOP_DAYS,
+      }
     const all = await orEmpty(allRuns(db), [])
     reports.keep(all)
     await askRepoTopLevels(
@@ -1921,6 +2023,9 @@ function createUiApi() {
       exists: true,
       runs: listRows(rows, tasks),
       tasks,
+      floor: floorOf(rows, tasks),
+      oldStops: oldStopIds(tasks, now),
+      recentStopDays: RECENT_STOP_DAYS,
     }
   }
 
@@ -1959,6 +2064,8 @@ function createUiApi() {
         path: repo?.key.startsWith('/') ? repo.key : null,
       },
       lineage,
+      lanes: runLanes(report),
+      waits: runWaits(report),
       checkLogs: checkLogFiles(seen.diagnosis.failure?.details ?? []),
       baselineSource,
       trace: deriveTrace({
@@ -2058,10 +2165,13 @@ function createUiApi() {
     }
   }
 
-  async function trend(wanted: string | null): Promise<TrendResponse> {
+  async function trend(
+    wanted: string | null,
+    includeFake: boolean,
+  ): Promise<TrendResponse> {
     const now = Date.now()
     const db = source()
-    if (!db) return { ...trendOf([], { now }), ...NO_SCOPE }
+    if (!db) return { ...trendOf([], { now, includeFake }), ...NO_SCOPE }
     const all = await orEmpty(allRuns(db), [])
     reports.keep(all)
     await askRepoTopLevels(
@@ -2081,9 +2191,48 @@ function createUiApi() {
     return {
       ...trendOf(
         built.map(({ run, report }) => ({ ...run, report })),
-        { now },
+        { now, includeFake },
       ),
       ...scope,
+    }
+  }
+
+  async function flow(
+    wanted: string | null,
+    includeFake: boolean,
+  ): Promise<FlowResponse> {
+    const now = Date.now()
+    const at = new Date(now).toISOString()
+    const db = source()
+    if (!db)
+      return { ...flowOf([], { now, includeFake }), ...NO_SCOPE, now: at }
+    const all = await orEmpty(allRuns(db), [])
+    reports.keep(all)
+    await askRepoTopLevels(
+      all.map((r) => r.input),
+      now,
+    )
+    const { scope, own, runs: picked } = scopeRuns(all, wanted)
+    const rows = picked.map((run) => ({
+      ...run,
+      parentId: repairParentId(run),
+    }))
+    const read = new Set(trendRunIds(rows, { now }))
+    const done = rows.filter((r) => read.has(r.id))
+    const built = await listedReports(reports, readOnce(db, done), done, all)
+    return {
+      ...flowOf(
+        built.map(({ run, report }) => ({
+          ...run,
+          parentId: repairParentId(run),
+          report,
+          name: runName(run.input),
+          repo: own.get(run.id)?.name ?? REPO.unknown,
+        })),
+        { now, includeFake },
+      ),
+      ...scope,
+      now: at,
     }
   }
 
@@ -2191,7 +2340,10 @@ function createUiApi() {
     const repo = url.searchParams.get('repo')
     if (pathname === '/api/runs') return runs(repo)
     if (pathname === '/api/compare') return compare(repo)
-    if (pathname === '/api/trend') return trend(repo)
+    if (pathname === '/api/trend')
+      return trend(repo, url.searchParams.get('fake') === '1')
+    if (pathname === '/api/flow')
+      return flow(repo, url.searchParams.get('fake') === '1')
     const match = /^\/api\/runs\/([^/]+)$/.exec(pathname)
     if (match?.[1]) return run(idOf(match[1]))
     const logs = /^\/api\/runs\/([^/]+)\/logs\/([^/]+)$/.exec(pathname)
@@ -2211,6 +2363,7 @@ function createUiApi() {
 
 export interface UiServerOptions {
   port: number
+  stateRoot?: string
 }
 
 export interface UiServer {
@@ -2304,23 +2457,83 @@ function sendJson(res: ServerResponse, status: number, body: unknown): void {
   res.end(JSON.stringify(body))
 }
 
+function withPageToken(html: string, token: string): string {
+  return html.replace(
+    TOKEN_META,
+    `<meta name="loop-ui-token" content="${token}" />`,
+  )
+}
+
+async function builtUi(token: string) {
+  const dir = join(packageRoot, 'dist', 'ui')
+  const index = withPageToken(
+    await readFile(join(dir, 'index.html'), 'utf8'),
+    token,
+  )
+  const assetsDir = join(dir, 'assets')
+  const assets = new Map(
+    (await readdir(assetsDir, { withFileTypes: true }))
+      .filter((asset) => asset.isFile())
+      .map((asset) => [
+        `/assets/${encodeURIComponent(asset.name)}`,
+        asset.name,
+      ]),
+  )
+  return async (
+    req: IncomingMessage,
+    res: ServerResponse,
+    pathname: string,
+  ) => {
+    if (req.method !== 'GET' && req.method !== 'HEAD')
+      return sendJson(res, 405, {
+        error: 'page files answer GET and HEAD only',
+      })
+    if (pathname === '/' || pathname === '/index.html') {
+      res.writeHead(200, {
+        'content-type': 'text/html; charset=utf-8',
+        'cache-control': 'no-store',
+      })
+      return res.end(req.method === 'HEAD' ? undefined : index)
+    }
+    const asset = assets.get(pathname)
+    if (!asset) return sendJson(res, 404, { error: 'page asset not found' })
+    const contentType =
+      {
+        '.js': 'text/javascript; charset=utf-8',
+        '.css': 'text/css; charset=utf-8',
+      }[extname(asset)] ?? 'application/octet-stream'
+    const content = await readFile(join(assetsDir, asset))
+    res.writeHead(200, {
+      'content-type': contentType,
+      'content-length': content.length,
+      'cache-control': 'public, max-age=31536000, immutable',
+    })
+    return res.end(req.method === 'HEAD' ? undefined : content)
+  }
+}
+
 /** Start the loopback server; resolves once it is listening. */
 export async function startUiServer(
   options: UiServerOptions,
 ): Promise<UiServer> {
   const host = '127.0.0.1'
-  const api = createUiApi()
+  const api = createUiApi(options.stateRoot ?? defaultStateRoot())
   // A fresh token per start, only ever sent inside the page. With CORS off,
   // a page of any other origin, another localhost port included, can
   // neither read it nor send this server's Origin.
   const token = randomBytes(32).toString('hex')
+  const serveBuiltUi = isSourceCheckout ? null : await builtUi(token)
   let port = options.port
   const onRequest = async (req: IncomingMessage, res: ServerResponse) => {
     const url = new URL(req.url ?? '/', `http://${host}`)
-    if (!url.pathname.startsWith('/api/')) return vite.middlewares(req, res)
     const hostHeader = req.headers.host ?? ''
     if (hostHeader !== `${host}:${port}` && hostHeader !== `localhost:${port}`)
       return sendJson(res, 403, { error: 'loopback host only' })
+    if (!url.pathname.startsWith('/api/')) {
+      if (serveBuiltUi) return serveBuiltUi(req, res, url.pathname)
+      vite?.middlewares(req, res)
+      return
+    }
     try {
       const write = actionPath(url.pathname)
       if (!write) {
@@ -2356,30 +2569,29 @@ export async function startUiServer(
   // such as the live-reload socket of an open tab, so those are tracked and
   // destroyed on close; otherwise Ctrl-C waits until the tab is closed.
   const upgraded = new Set<Duplex>()
-  server.on('upgrade', (_req, socket: Duplex) => {
-    upgraded.add(socket)
-    socket.once('close', () => upgraded.delete(socket))
-  })
+  if (isSourceCheckout)
+    server.on('upgrade', (_req, socket: Duplex) => {
+      upgraded.add(socket)
+      socket.once('close', () => upgraded.delete(socket))
+    })
   // Vite's live-reload socket shares this server, so it stays on loopback.
-  const vite = await (
-    await import('vite')
-  ).createServer({
-    configFile: join(packageRoot, 'vite.config.ts'),
-    appType: 'spa',
-    logLevel: 'warn',
-    // No CORS: another localhost origin must not read the page's token.
-    server: { cors: false, middlewareMode: true, hmr: { server } },
-    plugins: [
-      {
-        name: 'loop-ui-token',
-        transformIndexHtml: (html) =>
-          html.replace(
-            TOKEN_META,
-            `<meta name="loop-ui-token" content="${token}" />`,
-          ),
-      },
-    ],
-  })
+  const vite = isSourceCheckout
+    ? await (
+        await import('vite')
+      ).createServer({
+        configFile: join(packageRoot, 'vite.config.ts'),
+        appType: 'spa',
+        logLevel: 'warn',
+        // No CORS: another localhost origin must not read the page's token.
+        server: { cors: false, middlewareMode: true, hmr: { server } },
+        plugins: [
+          {
+            name: 'loop-ui-token',
+            transformIndexHtml: (html) => withPageToken(html, token),
+          },
+        ],
+      })
+    : null
   try {
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject)
@@ -2389,7 +2601,7 @@ export async function startUiServer(
       })
     })
   } catch (error) {
-    await vite.close()
+    await vite?.close()
     throw error
   }
   port = (server.address() as AddressInfo).port
@@ -2401,7 +2613,7 @@ export async function startUiServer(
       )
       server.closeAllConnections()
       for (const socket of upgraded) socket.destroy()
-      await vite.close()
+      await vite?.close()
       await closed
       await api.close()
     },

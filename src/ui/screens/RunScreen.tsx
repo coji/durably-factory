@@ -1,4 +1,3 @@
-import { unpricedModelsOf } from '../../engine/pricing-status'
 import type { Act } from '../components/ActionNotice'
 import { CopyAnnouncer, CopyButton, useCopy } from '../components/copy'
 import { Collapsible, Panel } from '../components/Layout'
@@ -17,8 +16,8 @@ import { COMMON, COPY, DETAIL } from '../glossary'
 import type { RunDetailResponse } from '../server'
 import { RecordPanels } from './run/RecordPanels'
 import { ReviewHighlightsPanel, ReviewsPanel } from './run/ReviewsPanel'
+import { RunTime } from './run/RunTime'
 import { SpecPanel } from './run/SpecPanel'
-import { StageTimings } from './run/StageTimings'
 import { StatusPanel } from './run/StatusPanel'
 import { tokensComplete, TriagePanel } from './run/SummaryPanel'
 import { UsagePanels } from './run/UsagePanels'
@@ -42,6 +41,7 @@ function RunHeader({ data }: { data: RunDetailResponse }) {
     archived: data.archived,
   })
   const { copied, copy } = useCopy()
+  const ahead = !['finished', 'stopped'].includes(data.diagnosis.kind)
   return (
     <div className="flex flex-col gap-2">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
@@ -69,7 +69,9 @@ function RunHeader({ data }: { data: RunDetailResponse }) {
         ) : null}
       </div>
       <TaskLineage runs={data.lineage} current={r.runId} now={data.now} />
-      <StageTrack pipeline={data.pipeline} />
+      {/* A finished or stopped run's stages are in the trace below; the
+          strip stays only while stages are still ahead. */}
+      {ahead ? <StageTrack pipeline={data.pipeline} /> : null}
     </div>
   )
 }
@@ -77,8 +79,8 @@ function RunHeader({ data }: { data: RunDetailResponse }) {
 /**
  * Everything under the run's name, which the polled page renders as the h1,
  * in the order a person reads it and stops: the conclusion and next step,
- * what the reviews fixed and left, the stages over time with their time and
- * cost, and the evidence, closed.
+ * what the reviews fixed and left, where the time and money went against
+ * the factory's average, the stages over time, and the evidence, closed.
  */
 export function RunScreen({
   data,
@@ -100,24 +102,14 @@ export function RunScreen({
       <RunHeader data={data} />
       <StatusPanel data={data} act={act} />
       <ReviewHighlightsPanel h={r.reviewHighlights} />
+      <RunTime data={data} />
       <Panel title={DETAIL.trace}>
-        <div className="flex flex-col gap-6">
-          <TraceView
-            trace={data.trace}
-            totals={totals}
-            serverNow={data.now}
-            runId={r.runId}
-          />
-          <div className="flex flex-col gap-2">
-            <h3 className="text-sm font-semibold">{DETAIL.timeAndCost}</h3>
-            <StageTimings
-              report={r}
-              baselineSource={data.baselineSource}
-              now={data.now}
-            />
-            <PricingNotice attempts={r.attempts} />
-          </div>
-        </div>
+        <TraceView
+          trace={data.trace}
+          totals={totals}
+          serverNow={data.now}
+          runId={r.runId}
+        />
       </Panel>
       <Collapsible title={DETAIL.evidence} note={DETAIL.evidenceNote} bare>
         <SpecPanel report={r} />
@@ -128,18 +120,4 @@ export function RunScreen({
       </Collapsible>
     </div>
   )
-}
-
-/** The reason a measured call has no cost, next to the visible cost totals. */
-export function PricingNotice({
-  attempts,
-}: {
-  attempts: import('../../engine/report').AttemptRow[]
-}) {
-  const models = unpricedModelsOf(attempts)
-  return models.length > 0 ? (
-    <p className="text-fg-2 text-sm break-words">
-      {DETAIL.unpricedModels(models)}
-    </p>
-  ) : null
 }

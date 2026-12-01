@@ -1,7 +1,6 @@
 /** Durably job: persist a decision, dispatch its stage, reduce the event. */
 import { mkdir, rm } from 'node:fs/promises'
-import { dirname, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { join } from 'node:path'
 
 import {
   defineJob,
@@ -50,6 +49,7 @@ import {
   configVersionOf,
   resolveVersions,
 } from '../engine/versions.js'
+import { factoryVersion, packageRoot } from '../installation.js'
 import {
   createTarget,
   prepareRepoTarget,
@@ -116,6 +116,8 @@ import {
 } from './target.js'
 import {
   TEST_PROBE_FILES,
+  TEST_PROBE_MAX_BASE_ARG,
+  TEST_PROBE_MAX_BASE_ARGS,
   TEST_PROBE_MAX_GLOB,
   TEST_PROBE_MAX_RULES,
 } from './test-probe.js'
@@ -211,7 +213,9 @@ export const generateSchema = z
  * The path is never part of a longer element, so no shell or tool splits
  * it. At most `TEST_PROBE_MAX_RULES` entries of globs up to
  * `TEST_PROBE_MAX_GLOB` characters, so the globs the result lists stay a
- * few KiB of its 32 KiB.
+ * few KiB of its 32 KiB. An entry may add `baseArgs`, appended after
+ * `command` on the base side only, and `baseTimeoutMs`, the base side's
+ * limit in place of `checkTimeoutMs` (ADR-0065).
  */
 export const testProbeSchema = z
   .array(
@@ -234,6 +238,28 @@ export const testProbeSchema = z
               message: `"${TEST_PROBE_FILES}" must be an element of its own, not part of one`,
             },
           ),
+        // ADR-0065: arguments appended to the base side's argv only, such
+        // as a runner's stop-at-first-failure flag, and the base side's own
+        // time limit, below `checkTimeoutMs` (checked at trigger).
+        baseArgs: z
+          .array(
+            z
+              .string()
+              .min(1)
+              .max(TEST_PROBE_MAX_BASE_ARG)
+              .refine((arg) => !arg.includes(TEST_PROBE_FILES), {
+                message: `baseArgs may not contain "${TEST_PROBE_FILES}": the file's path is in command`,
+              }),
+          )
+          .min(1)
+          .max(TEST_PROBE_MAX_BASE_ARGS)
+          .optional(),
+        baseTimeoutMs: z
+          .number()
+          .int()
+          .positive()
+          .max(MAX_TIMEOUT_MS)
+          .optional(),
       })
       .strict(),
   )
@@ -251,6 +277,32 @@ export const reviewBlockerThresholdSchema = z.number().int().min(0).max(100)
 
 /** The threshold a new trigger fixes when factory.json names none. */
 export const DEFAULT_REVIEW_BLOCKER_THRESHOLD = 5
+
+/**
+ * `review.laterRounds` in factory.json and a target's `reviewLaterRounds`
+ * (ADR-0062): what a code or spec review after a repair may block on.
+ * "scoped": only an earlier blocker the repair left unfixed, a defect the
+ * repair introduced, or a problem inside the repair's diff; anything else it
+ * finds is a non-blocker. "whole": anything, as every review before it.
+ */
+export const reviewLaterRoundsSchema = z.enum(['scoped', 'whole'])
+export type ReviewLaterRounds = z.infer<typeof reviewLaterRoundsSchema>
+
+/** What a new trigger fixes when factory.json names none. */
+export const DEFAULT_REVIEW_LATER_ROUNDS: ReviewLaterRounds = 'scoped'
+
+/**
+ * `review.onFailedCheck` in factory.json and a target's
+ * `reviewOnFailedCheck` (ADR-0064): with `parallelReview`, what a failed
+ * check does to a review already sent. "finish": it runs to its answer,
+ * which goes to the next repair with the round's other reviews. "cancel":
+ * it is ended at once and hands the repair nothing, as before.
+ */
+export const reviewOnFailedCheckSchema = z.enum(['finish', 'cancel'])
+export type ReviewOnFailedCheck = z.infer<typeof reviewOnFailedCheckSchema>
+
+/** What a new trigger fixes when factory.json names none. */
+export const DEFAULT_REVIEW_ON_FAILED_CHECK: ReviewOnFailedCheck = 'finish'
 
 /** Where an input came from. Its hash is taken from the stored content. */
 const inputFileSchema = z.object({ path: z.string().min(1) })
@@ -312,7 +364,8 @@ const targetSchema = z
         .optional(),
       /**
        * The directory, relative to the worktree, whose files a completed
-       * check leaves for the reviewers. Absent or null: none.
+       * check leaves for the reviewers, and for the repair after a failed
+       * check. Absent or null: none.
        */
       checkArtifacts: z.string().min(1).nullable().optional(),
       /** Where each input came from, when it was read from a file. */
@@ -358,6 +411,17 @@ const targetSchema = z
        * Null or absent, as on a run stored before it existed: no such rule.
        */
       reviewSessionMode: z.enum(['fresh', 'reuse-experiment']).optional(),
+      /**
+       * What a review after a repair may block on, fixed at trigger
+       * (ADR-0062). Absent, as on a run stored before it existed: "whole".
+       */
+      reviewLaterRounds: reviewLaterRoundsSchema.optional(),
+      /**
+       * What a failed check does to a review already sent beside it, fixed
+       * at trigger (ADR-0064). Absent, as on a run stored before it
+       * existed: "cancel".
+       */
+      reviewOnFailedCheck: reviewOnFailedCheckSchema.optional(),
       reviewBlockerThreshold: reviewBlockerThresholdSchema
         .nullable()
         .optional(),
@@ -670,7 +734,9 @@ function isSuspension(error: unknown): boolean {
  * Whether a run checks its base commit before any agent call. A repair of a
  * verification-failed parent keeps the setting for its own children but
  * never runs the baseline: its base is the candidate the check failed on,
- * and that failure is its findings (ADR-0030).
+ * and that failure is its findings (ADR-0030). Nor does a repair of a
+ * decision-needed parent: its base was never checked, and finishing it is
+ * the repair's work (ADR-0067).
  */
 function runsBaselineCheck(
   baselineCheck: boolean | undefined,
@@ -678,7 +744,8 @@ function runsBaselineCheck(
 ): boolean {
   return (
     baselineCheck === true &&
-    repairOf?.parentConclusion !== 'verification-failed'
+    repairOf?.parentConclusion !== 'verification-failed' &&
+    repairOf?.parentConclusion !== 'decision-needed'
   )
 }
 
@@ -686,7 +753,8 @@ function runsBaselineCheck(
  * A run that repairs another run's last candidate from outside findings: an
  * approved, delivered one, or one that stopped failing the check, with
  * reviewers still asking for changes, or on a review that did not finish
- * after the check passed (ADR-0030).
+ * after the check passed (ADR-0030), or before the check on an owner
+ * decision its implementer asked for (ADR-0067).
  * Built by `factory repair` from the parent's stored input and setup; the
  * worker never resolves these profiles again.
  */
@@ -706,6 +774,7 @@ const repairOfSchema = z
         'verification-failed',
         'review-cap-reached',
         'review-incomplete',
+        'decision-needed',
       ])
       .optional(),
     /** Stored once at trigger; its SHA-256 is taken from this content. */
@@ -718,6 +787,34 @@ const repairOfSchema = z
       inputFileSchema,
       z.object({ parentRun: z.string().min(1) }),
     ]),
+    /**
+     * The findings-json blockers of a review-cap-reached parent's last
+     * round, by neutral reviewer name, when the findings were built from
+     * them (ADR-0062). Absent otherwise.
+     */
+    parentBlockers: z.string().min(1).optional(),
+    /**
+     * What the check that failed on a verification-failed parent's last
+     * candidate left, when the findings were built from it: its kind, exit
+     * code and log paths, and the parent's copy of its artifacts. The first
+     * repair is shown them and may read them. Absent otherwise.
+     */
+    parentCheck: z
+      .object({
+        failureKind: z.enum(['timeout', 'setup', 'test', 'unknown']).nullable(),
+        exitCode: z.number().nullable(),
+        log: z
+          .object({
+            stdoutPath: z.string().min(1),
+            stderrPath: z.string().min(1),
+            writeError: z.string().optional(),
+          })
+          .strict()
+          .nullable(),
+        artifactsDir: z.string().min(1).nullable(),
+      })
+      .strict()
+      .optional(),
     /** The effective profiles the parent recorded at setup. */
     profiles: z
       .object({
@@ -879,6 +976,8 @@ const inputSchema = z
         runId: nonBlank,
         candidateCommit: nonBlank,
         candidateBranch: nonBlank,
+        /** The candidate's changes were moved from this base onto a newer one. */
+        onto: z.object({ from: nonBlank, to: nonBlank }).optional(),
       })
       .optional(),
     /**
@@ -1009,7 +1108,7 @@ const inputSchema = z
         input.repairOf.parentConclusion !== 'approved'),
     {
       message:
-        "findings built from a run's record must name the parent run, which stopped verification-failed, review-cap-reached or review-incomplete",
+        "findings built from a run's record must name the parent run, which stopped verification-failed, review-cap-reached, review-incomplete or decision-needed",
       path: ['repairOf', 'findingsFile'],
     },
   )
@@ -1025,6 +1124,7 @@ const outputSchema = z.object({
     'verification-failed',
     'review-cap-reached',
     'generate-failed',
+    'decision-needed',
   ]),
   candidate: candidateSchema.nullable(),
   iterations: z.number(),
@@ -1045,6 +1145,11 @@ const outputSchema = z.object({
    * remove. The run is approved and delivered either way.
    */
   worktreeCleanupWarning: z.string().nullable().optional(),
+  /**
+   * The DECISION NEEDED lines of the last candidate's NOTES on a
+   * `decision-needed` run (ADR-0067); absent on every other conclusion.
+   */
+  decisionNeeded: z.array(z.string().min(1)).min(1).optional(),
   /** Null when the run had no triage profile. */
   triage: z
     .object({
@@ -1063,8 +1168,6 @@ const outputSchema = z.object({
     .nullable(),
 })
 
-/** Example package root (`src/factory/` -> `src/` -> package). */
-const packageRoot = join(dirname(fileURLToPath(import.meta.url)), '..', '..')
 const subjectDir = () => join(packageRoot, 'subject')
 
 /** Build one value per role. */
@@ -1721,6 +1824,11 @@ export function createAgentLoopJob(options: AgentLoopJobOptions) {
                               ? 'check-output'
                               : 'findings',
                           parentConclusion: repairOf.parentConclusion,
+                          ...(repairOf.parentCheck &&
+                          'parentRun' in repairOf.findingsFile &&
+                          repairOf.parentConclusion === 'verification-failed'
+                            ? { parentCheck: repairOf.parentCheck }
+                            : {}),
                         }
                       : null,
                     // The parent's candidate is checked again here, not only
@@ -1842,6 +1950,27 @@ export function createAgentLoopJob(options: AgentLoopJobOptions) {
               input.target.kind === 'repo'
                 ? (input.target.reviewBlockerThreshold ?? null)
                 : null
+            // "whole" on the sample and on a run stored before it existed
+            // (ADR-0062).
+            const reviewLaterRounds: ReviewLaterRounds =
+              input.target.kind === 'repo'
+                ? (input.target.reviewLaterRounds ?? 'whole')
+                : 'whole'
+            // "cancel" on the sample and on a run stored before it existed
+            // (ADR-0064).
+            const reviewOnFailedCheck: ReviewOnFailedCheck =
+              input.target.kind === 'repo'
+                ? (input.target.reviewOnFailedCheck ?? 'cancel')
+                : 'cancel'
+            // A repair run's first review continues the parent's last round
+            // only when the parent stopped at its review cap and the findings
+            // are the factory's copy of those reviews' blockers: then that
+            // round is the earlier one (ADR-0062).
+            const parentBlockers =
+              reviewLaterRounds === 'scoped' &&
+              input.repairOf?.parentConclusion === 'review-cap-reached'
+                ? (input.repairOf.parentBlockers ?? null)
+                : null
             const instructionsVersion = INSTRUCTIONS_VERSION
             // Fixed here with the CLI version just recorded, so a restarted
             // worker with another environment never changes how this run's
@@ -1888,6 +2017,7 @@ export function createAgentLoopJob(options: AgentLoopJobOptions) {
                 review,
                 reviewBlockerThreshold,
                 reviewSessionMode,
+                reviewLaterRounds,
                 codeReview: !codeReviewOff,
                 spec,
                 prompts: input.prompts,
@@ -1904,6 +2034,9 @@ export function createAgentLoopJob(options: AgentLoopJobOptions) {
                     recheckOf: {
                       runId: input.recheckOf.runId,
                       candidateCommit: input.recheckOf.candidateCommit,
+                      ...(input.recheckOf.onto
+                        ? { onto: input.recheckOf.onto }
+                        : {}),
                     },
                   }
                 : {}),
@@ -1941,6 +2074,12 @@ export function createAgentLoopJob(options: AgentLoopJobOptions) {
               codexPath,
               ...(Object.keys(review).length > 0 ? { review } : {}),
               reviewBlockerThreshold,
+              // Recorded on every run set up with it, so a repair inherits
+              // it as it is; absent: "whole" (ADR-0062).
+              reviewLaterRounds,
+              // Recorded on every run set up with it, so a repair inherits
+              // it as it is; absent: "cancel" (ADR-0064).
+              reviewOnFailedCheck,
               ...(spec ? { spec } : {}),
               // Only when on, so a run without it keeps the setup it had.
               ...(parallelReview ? { parallelReview } : {}),
@@ -1953,6 +2092,7 @@ export function createAgentLoopJob(options: AgentLoopJobOptions) {
                       runId: repairOf.runId,
                       candidateCommit: repairOf.candidateCommit,
                       parentConclusion: repairOf.parentConclusion,
+                      ...(parentBlockers ? { parentBlockers } : {}),
                     },
                   }
                 : {}),
@@ -1967,6 +2107,7 @@ export function createAgentLoopJob(options: AgentLoopJobOptions) {
           {
             metadata: {
               stage: 'setup',
+              factoryVersion,
               provider: input.provider,
               context: input.context,
               target: input.target.kind,
@@ -2158,7 +2299,8 @@ export function createAgentLoopJob(options: AgentLoopJobOptions) {
         // matching passing result of another run is used instead, once the
         // worktree is proven to be as the check would need it. The choice is
         // this step's output, so a replay never looks again. A repair of a
-        // verification-failed parent skips it (`runsBaselineCheck`).
+        // verification-failed or decision-needed parent skips it
+        // (`runsBaselineCheck`).
         if (
           runsBaselineCheck(runSetup.baselineCheck, runSetup.repairOf) &&
           target instanceof RepoTarget &&

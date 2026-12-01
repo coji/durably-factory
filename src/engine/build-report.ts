@@ -6,14 +6,21 @@ import { dirname, join } from 'node:path'
 import type { AnyDurably, Run } from '@coji/durably'
 
 import type { CodeResponse } from '../factory/code-response.js'
-import { asThresholdException } from '../factory/events.js'
+import {
+  asLaterRoundException,
+  asTestException,
+  asThresholdException,
+} from '../factory/events.js'
 import {
   candidateArtifactsDirOf,
   checkArtifactFiles,
 } from '../factory/references.js'
 import { REPAIR_OF_LABEL, triageThatRuns } from '../factory/repair.js'
 import type { GenerationRecord } from '../factory/target.js'
-import { testProbeOutcomeOf } from '../factory/test-probe.js'
+import {
+  stoppedAtBaseLimit,
+  testProbeOutcomeOf,
+} from '../factory/test-probe.js'
 import {
   BASELINE_STEP,
   REPAIR_SESSION_STEP,
@@ -30,6 +37,7 @@ import {
   type TestProbeRecord,
 } from '../factory/types.js'
 import { classifyRun, stageStep } from './failure-reasons.js'
+import { formatters } from './format.js'
 import { PRICE_BASIS } from './pricing.js'
 import {
   boundedDenials,
@@ -57,6 +65,8 @@ import {
   usageOf,
   type AttemptRow,
   type BelowThresholdBlockers,
+  type LaterRoundNonBlockers,
+  type BlockingRuleNonBlockers,
   type LoopReport,
   type ReportAgentTimeouts,
   type ReportBaseline,
@@ -94,6 +104,9 @@ import {
 } from './status.js'
 import { TERMINAL_STATUSES } from './terminal.js'
 
+/** The report's own lines are English, like its Markdown. */
+const { formatDuration } = formatters('en')
+
 interface PersistedProfile {
   provider?: string
   requestedModel?: string | null
@@ -112,6 +125,7 @@ interface PersistedInput {
     runId: string
     candidateCommit: string
     candidateBranch: string
+    onto?: { from: string; to: string }
   }
   agentTimeoutMs?: number
   agentIdleTimeoutMs?: number
@@ -256,6 +270,12 @@ function asFinding(value: unknown): ReportFinding | null {
   )
     return null
   const exception = asThresholdException(f.thresholdException)
+  const laterRound =
+    f.severity === 'non-blocker'
+      ? asLaterRoundException(f.laterRoundException)
+      : undefined
+  const testMark =
+    f.severity === 'non-blocker' ? asTestException(f.testException) : undefined
   return {
     severity: f.severity,
     title: f.title,
@@ -265,6 +285,8 @@ function asFinding(value: unknown): ReportFinding | null {
     ...(typeof f.likelihood === 'number' ? { likelihood: f.likelihood } : {}),
     ...(typeof f.impact === 'number' ? { impact: f.impact } : {}),
     ...(exception ? { thresholdException: exception } : {}),
+    ...(laterRound ? { laterRoundException: laterRound } : {}),
+    ...(testMark ? { testException: testMark } : {}),
   }
 }
 
@@ -587,9 +609,29 @@ function testProbesOf(steps: StoredStep[]): ReportTestProbe[] {
           couldNotRun: files.flatMap((f) =>
             (['base', 'candidate'] as const).flatMap((side) => {
               const result = f[side]
-              return result.ran ? [] : [`${f.path} (${side}): ${result.reason}`]
+              return result.ran || stoppedAtBaseLimit(result)
+                ? []
+                : [`${f.path} (${side}): ${result.reason}`]
             }),
           ),
+          unfinishedOnBase: files.filter(
+            (f) => testProbeOutcomeOf(f) === 'unfinished-on-base',
+          ).length,
+          baseNotFull: files.flatMap((f) => {
+            const why = [
+              ...(f.baseCommand
+                ? [
+                    `ran with baseArgs appended (${f.baseCommand.slice(f.command.length).join(' ')}), which may stop it at its first failure`,
+                  ]
+                : []),
+              ...(stoppedAtBaseLimit(f.base)
+                ? [
+                    `stopped at its base time limit of ${formatDuration(f.base.stoppedAtMs)} (baseTimeoutMs)`,
+                  ]
+                : []),
+            ]
+            return why.length > 0 ? [`${f.path} (base): ${why.join('; ')}`] : []
+          }),
         },
       ]
     })
@@ -762,6 +804,73 @@ export function belowThresholdBlockersOf(
       ]
     }),
   )
+}
+
+/**
+ * The kept non-blockers each review marked as kept from blocking by the
+ * later-round rule, by stage, round and lens; see `LaterRoundNonBlockers`.
+ * Only rounds whose verdicts counted: a code round discarded, cancelled or
+ * pending beside a failed check is not a round the state knows. A spec
+ * round has no status and always counted.
+ */
+export function laterRoundNonBlockersOf(
+  rounds: { stage: 'code' | 'spec'; rounds: ReportReviewRound[] }[],
+): LaterRoundNonBlockers[] {
+  return rounds.flatMap(({ stage, rounds: list }) =>
+    list
+      .filter((round) => (round.status ?? 'completed') === 'completed')
+      .flatMap((round) =>
+        round.reviews.flatMap((review) => {
+          const count = (review.findings?.nonBlocker ?? []).filter(
+            (f) => f.laterRoundException !== undefined,
+          ).length
+          return count > 0
+            ? [{ stage, round: round.round, lens: review.lens, count }]
+            : []
+        }),
+      ),
+  )
+}
+
+/**
+ * The non-blockers the shared blocking rule makes worth a look, by round
+ * and lens; see `BlockingRuleNonBlockers`. None without a threshold of 1 or
+ * more. Only rounds whose verdicts counted.
+ */
+export function blockingRuleNonBlockersOf(
+  threshold: number | null,
+  rounds: ReportReviewRound[],
+): BlockingRuleNonBlockers[] {
+  if (threshold == null || threshold < 1) return []
+  return rounds
+    .filter((round) => (round.status ?? 'completed') === 'completed')
+    .flatMap((round) =>
+      round.reviews.flatMap((review) => {
+        const kept = review.findings?.nonBlocker ?? []
+        const aboveThreshold = kept.filter(
+          (f) =>
+            f.laterRoundException === undefined &&
+            // A test or check finding is counted apart, scored or not.
+            f.testException === undefined &&
+            f.likelihood !== undefined &&
+            f.impact !== undefined &&
+            f.likelihood * f.impact >= threshold,
+        ).length
+        const testException = kept.filter(
+          (f) => f.testException !== undefined,
+        ).length
+        return aboveThreshold + testException > 0
+          ? [
+              {
+                round: round.round,
+                lens: review.lens,
+                aboveThreshold,
+                testException,
+              },
+            ]
+          : []
+      }),
+    )
 }
 
 /**
@@ -1301,13 +1410,15 @@ export function repairParentId(run: {
  * mapping `factory status` and the web UI share.
  */
 export function taskRunInput(
-  run: Pick<Run, 'id' | 'createdAt' | 'labels' | 'input'>,
+  run: Pick<Run, 'id' | 'createdAt' | 'labels' | 'input'> &
+    Partial<Pick<Run, 'completedAt' | 'updatedAt'>>,
   kind: DiagnosisKind,
   report: Pick<LoopReport, 'summary' | 'fake'>,
 ): TaskRunInput {
   return {
     id: run.id,
     createdAt: run.createdAt,
+    endedAt: run.completedAt ?? run.updatedAt ?? null,
     parentId: repairParentId(run),
     kind,
     approved: report.summary.success,
@@ -1354,6 +1465,12 @@ export async function buildReport(
   const run = await durably.getRun(runId)
   if (!run) throw new Error(`run not found: ${runId}`)
   const attempts = await durably.getStepAttempts(runId)
+  const setupAttempt = attempts
+    .filter((attempt) => attempt.stepName === 'setup')
+    .at(-1)
+  const setupVersion = (
+    setupAttempt?.metadata as { factoryVersion?: unknown } | null
+  )?.factoryVersion
   const waits = await durably.getWaits(runId)
   const failure = await classifyRun(durably, run)
   const input = run.input as PersistedInput | null
@@ -1507,6 +1624,8 @@ export async function buildReport(
     codeReview?: unknown
     review?: Partial<Record<string, { output?: string }>>
     reviewBlockerThreshold?: number | null
+    reviewLaterRounds?: 'scoped' | 'whole'
+    reviewOnFailedCheck?: 'finish' | 'cancel'
     agentTimeoutMs?: number
     agentIdleTimeoutMs?: number
   } | null
@@ -1583,6 +1702,7 @@ export async function buildReport(
     input: run.input,
     output: run.output,
     fake: isFake,
+    factoryVersion: typeof setupVersion === 'string' ? setupVersion : null,
     configVersion,
     agentTimeouts,
     reviewBlockerThreshold,
@@ -1591,6 +1711,24 @@ export async function buildReport(
       reviewBlockerThreshold,
       reviewRounds,
     ),
+    ...(setupOutput?.reviewLaterRounds === 'scoped' ||
+    setupOutput?.reviewLaterRounds === 'whole'
+      ? { reviewLaterRounds: setupOutput.reviewLaterRounds }
+      : {}),
+    // Only beside the check, where a failed check meets a review.
+    ...(setupOutput?.parallelReview === true &&
+    (setupOutput.reviewOnFailedCheck === 'finish' ||
+      setupOutput.reviewOnFailedCheck === 'cancel')
+      ? { reviewOnFailedCheck: setupOutput.reviewOnFailedCheck }
+      : {}),
+    blockingRuleNonBlockers: blockingRuleNonBlockersOf(
+      reviewBlockerThreshold,
+      reviewRounds,
+    ),
+    laterRoundNonBlockers: laterRoundNonBlockersOf([
+      { stage: 'code', rounds: reviewRounds },
+      { stage: 'spec', rounds: specRoundsOf(steps) },
+    ]),
     summary: summarizeRun({
       status: run.status,
       output: run.output,

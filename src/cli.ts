@@ -1,10 +1,9 @@
-#!/usr/bin/env tsx
+#!/usr/bin/env node
 /** CLI: worker | trigger | repair | status | wait | waits | approve | reject | spec-revise | retrigger | archive | unarchive | prune | report | compare | ui | seed */
 import { spawn } from 'node:child_process'
 import { closeSync, mkdirSync, openSync } from 'node:fs'
 import { mkdir, writeFile } from 'node:fs/promises'
-import { dirname, isAbsolute, join } from 'node:path'
-import { fileURLToPath } from 'node:url'
+import { dirname, join, resolve } from 'node:path'
 
 import type { Run } from '@coji/durably'
 
@@ -25,9 +24,12 @@ import { isSpecWait } from './approval.js'
 import { automaticRetries } from './automatic-retry.js'
 import {
   acquireWorkerLock,
+  configuredStateRoot,
+  defaultStateRoot,
   createAgentDurably,
   dbPath,
   LEASE_MS,
+  STATE_DIR_ENV,
   probeWorkerLock,
   reclaimWorkerLeases,
   sweepRunScratch,
@@ -74,6 +76,12 @@ import { timeoutMsSchema } from './factory/job.js'
 import { runRootOf } from './factory/layout.js'
 import { referencesFromRun } from './factory/references.js'
 import {
+  cliPath,
+  factoryVersion,
+  isSourceCheckout,
+  packageRoot,
+} from './installation.js'
+import {
   buildTriggerInput,
   REPEATED_FLAG,
   readNotesFile,
@@ -85,10 +93,7 @@ import {
 
 async function emit(text: string, out: string | undefined): Promise<void> {
   if (out) {
-    const here = dirname(fileURLToPath(import.meta.url))
-    // `join` does not reset on an absolute segment, so without this an
-    // absolute --out lands under the example directory instead.
-    const dest = isAbsolute(out) ? out : join(here, '..', out)
+    const dest = resolve(isSourceCheckout ? packageRoot : process.cwd(), out)
     await mkdir(dirname(dest), { recursive: true })
     await writeFile(dest, text)
     console.log(`wrote ${dest}`)
@@ -167,7 +172,7 @@ function args(): Record<string, string> {
  * lock holder's own, shown only while it holds the lock.
  */
 function workerStatus() {
-  const { running, holder, unknownReason } = probeWorkerLock()
+  const { running, holder, unknownReason } = probeWorkerLock(stateRoot)
   return {
     /** Null when the lock could not be read. */
     running,
@@ -566,8 +571,6 @@ function localDate(date: Date): string {
   return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`
 }
 
-const CLI_PATH = fileURLToPath(import.meta.url)
-
 /** A worker `startWorkerIfNeeded` started, and the file it logs to. */
 interface AutoStartedWorker {
   pid: number
@@ -636,15 +639,15 @@ async function startWorkerIfNeeded(
       process.execPath,
       [
         ...process.execArgv,
-        CLI_PATH,
+        cliPath,
         'worker',
         '--exit-when-idle',
         '--idle-ms',
         String(idleMs),
       ],
       {
-        cwd: join(dirname(CLI_PATH), '..'),
-        env: process.env,
+        cwd: packageRoot,
+        env: { ...process.env, [STATE_DIR_ENV]: durably.stateRoot },
         detached: true,
         stdio: ['ignore', fd, fd],
       },
@@ -667,7 +670,8 @@ async function startWorkerIfNeeded(
 
 function usage(): void {
   console.log(`durably-factory — local agent factory
-Commands (run from the repository root):
+Commands:
+  ${FACTORY_COMMAND} --version                show the installed Factory version
   ${FACTORY_COMMAND} worker [--exit-when-idle [--idle-ms <ms>]]
                                             start worker (long-running; kill -9 to test resume)
                                             one per state root: a second one is refused.
@@ -689,9 +693,9 @@ Commands (run from the repository root):
                   [--context-file <file>]
                   [--max-iterations <n>]    new run that repairs the last candidate of an approved,
                                             delivered repository run from outside findings, or of
-                                            one that stopped verification-failed or
-                                            review-cap-reached, or failed review-incomplete
-                                            after its check passed (see below)
+                                            one that stopped verification-failed,
+                                            review-cap-reached or decision-needed, or failed
+                                            review-incomplete after its check passed (see below)
   ${FACTORY_COMMAND} status [--format text|json]     tasks that wait on a person, stopped unresolved or
                                             run now: a first run and its repair runs are one task,
                                             shown by its representative run's reason and next command
@@ -711,6 +715,9 @@ Commands (run from the repository root):
                                             fix the blocked spec once more with the notes,
                                             then review it once more
   ${FACTORY_COMMAND} recheck --run <id>              check and review the same candidate without implementation or findings
+  ${FACTORY_COMMAND} recheck --run <id> --onto <ref>
+                                            the same, on the candidate's changes moved onto a newer
+                                            base commit; refused when they conflict
   ${FACTORY_COMMAND} resume --run <id> --acknowledge-uncertain
                                             resend an unknown call after inspecting provider history
                                             and worktree; stop the worker first; keep completed work
@@ -742,6 +749,7 @@ Commands (run from the repository root):
   ${FACTORY_COMMAND} report --run <id> [--format json|md] [--out <file>]
   ${FACTORY_COMMAND} compare --runs <id,id,...> [--format json|md] [--out <file>]
   ${FACTORY_COMMAND} compare --trend [--days 30] [--include-fake] [--format json|md] [--out <file>]
+  ${FACTORY_COMMAND} compare --flow [--days 30] [--include-fake] [--format json|md] [--out <file>]
                                             tasks whose newest run finished in the last --days days,
                                             by that week (Monday, local time) and the first run's
                                             code model/effort: first-pass and final approval, and
@@ -760,7 +768,10 @@ Repository config: factory.json at the repository root, or --config <file>:
     "sandbox": { "network": ["code", "repair"] },
     "selfCheck": [["pnpm", "lint"], ["pnpm", "typecheck"]],
     "generate": [["pnpm", "screenshots:update"]],
-    "review": { "blockerThreshold": 5, "sessionMode": "fresh" },
+    "testProbe": [{ "glob": "test/**/*.test.ts", "command": ["pnpm", "vitest", "run", "{files}"],
+                    "baseArgs": ["--bail=1"], "baseTimeoutMs": 300000 }],
+    "review": { "blockerThreshold": 5, "sessionMode": "fresh", "laterRounds": "scoped",
+                "onFailedCheck": "finish" },
     "checkTimeoutMs": 900000, "agentTimeoutMs": 7200000, "agentIdleTimeoutMs": 900000,
     "commit": { "authorName": "...", "authorEmail": "...",
                 "messageTemplate": "...", "publishSquashed": false },
@@ -802,12 +813,17 @@ Repository config: factory.json at the repository root, or --config <file>:
   "parallelReview": true starts verification and both reviews of each sealed
   candidate together (default false: review follows a passing check, as
   before). Reviewers then read the candidate's sealed tree and diff, never
-  the worktree the check runs in. A check that fails ends the reviews still
-  running (cancelled, superseded-by-verify) and sets aside the ones that
-  answered (discarded, verify-failed); neither is used for an approval, nor
-  counted toward the review cap. The next repair in the same run gets the
-  check failure first, then the answered reviews of that round as untrusted
-  findings; a cancelled review hands it nothing. A round whose check has no
+  the worktree the check runs in. A check that fails skips a review not yet
+  sent (cancelled, superseded-by-verify). With "review.onFailedCheck"
+  "finish" (the default, fixed at trigger) a review already sent runs to
+  its answer, so the repair starts later by the time it still needs; with
+  "cancel" it is ended at once (cancelled, superseded-by-verify), as before
+  and as on a run stored before the setting existed, and a repair of it.
+  The reviews that answered are set aside (discarded, verify-failed);
+  neither kind is used for an approval, nor counted toward the review cap.
+  The next repair in the same run gets the check failure first, then the
+  answered reviews of that round as untrusted findings; a cancelled review
+  hands it nothing. A round whose check has no
   result yet, or ended with an error, is pending (verify-pending) and not
   counted either. Only a candidate that passes both is approved. The
   report, compare and compare --trend show what the reviews of failed
@@ -837,6 +853,24 @@ Repository config: factory.json at the repository root, or --config <file>:
   FACTORY_RUN_ID. What they change is part of the candidate; the report and
   the reviewers are told which paths they changed. A failure stops the run
   as generate-failed before the candidate is sealed or verified.
+  From local-factory.v10 the implementer and repairer may end their NOTES
+  with "DECISION NEEDED: <what and why>" lines when the spec, the owner's
+  decisions or the protected scope forbid every fix they can see. A sealed
+  candidate whose reply has one stops the run as decision-needed before the
+  pinned check and any review, keeping the candidate; repair it with
+  --context-file answering the decisions.
+  "testProbe" lists 1 to 20 { glob, command } entries: each added or
+  modified file matching a glob runs on its own, with "{files}" (an element
+  of its own) replaced by its path, once in a worktree at the base commit
+  and once in the candidate, each within checkTimeoutMs, and the reviewers
+  get the exit codes and output tails (ADR-0039). The base side only shows
+  whether the new test fails there, so an entry may add "baseArgs",
+  appended after "command" on the base side only (such as ["--bail=1"] for
+  Vitest, to stop at the first failure), and "baseTimeoutMs", a base-side
+  limit below checkTimeoutMs; a base stopped there is recorded as "did not
+  finish on the base", not as "could not run". The result and the report
+  say which base runs were cut short this way (ADR-0065). The probe never
+  stops the run.
   "review.sessionMode" defaults to "fresh". The opt-in "reuse-experiment"
   continues each reviewer independently, then requires two fresh reviews of
   the same candidate before approval or delivery. Final calls count in cost
@@ -853,10 +887,31 @@ Repository config: factory.json at the repository root, or --config <file>:
   The reviewer classifies; the factory keeps the scores and never changes a
   severity. A blocker kept below the threshold is to name its
   "thresholdException" (not-product or explicit-requirement), and the report
-  counts such blockers by round and lens, with and without one. 0 adds no
+  counts such blockers by round and lens, with and without one.
+  From local-factory.v9 both reviewers get the same blocking rule: a product
+  finding at or above the threshold blocks, a missed stated requirement
+  blocks, and a finding about whether tests or checks are sufficient blocks
+  only when they would let through a failure the task, the spec's
+  acceptance criteria or the confirmed context names; otherwise it is a
+  non-blocker marked "testException": "unnamed-failure". Neither reviewer
+  blocks or passes for a reason outside the rule. The report counts, by
+  round and reviewer, non-blockers at or above the threshold and the marked
+  test findings. 0 adds no
   such rule; a repair of review feedback is still told "Do not design for
   rare or future cases nobody asked for." whatever the threshold. Verdict
   reviews and spec reviews are not affected.
+  "review.laterRounds" ("scoped" by default, or "whole") is fixed at
+  trigger and applies to findings-json reviews only; a verdict review is
+  reviewed whole in every round. With "scoped", the first code review round and the first spec
+  review round are told to report every blocker at once. A later round,
+  after a repair or a spec fix, may block only on an earlier blocker that is
+  not fixed, a defect the repair introduced, or a problem inside the repair
+  diff; it still reads the whole change, and reports anything else as a
+  non-blocker, which a findings-json review marks "laterRoundException":
+  "outside-repair" and the report counts by round and reviewer. The first
+  review of a repair of a review-cap-reached run is a later round of the
+  parent's last one. "whole" reviews every round as before. A run stored
+  before the setting existed, and a repair of it, keeps "whole".
   "codexPath" names the Codex CLI to launch, relative to the config file;
   without it, codex on PATH first, then the bundled CLI.
   "name" (a non-empty string) is the repository's name on the web UI in
@@ -874,18 +929,20 @@ Repository config: factory.json at the repository root, or --config <file>:
   squashed branch when "publishSquashed" is true; without --publish neither
   is pushed.
   repair starts a child run from a parent run that completed approved and
-  delivered its last candidate, or completed verification-failed or
-  review-cap-reached with a recorded last candidate, or failed with a
+  delivered its last candidate, or completed verification-failed,
+  review-cap-reached or decision-needed with a recorded last candidate, or failed with a
   review-incomplete error after the check passed on its last sealed
   candidate, whose candidate branch still points at that commit. Every
   other conclusion or failure is refused. An approved parent needs
-  --findings-file. For the other three it is optional: without it, a
+  --findings-file. For the others it is optional: without it, a
   verification-failed parent's findings are built from its stored output
   tail and exit code of the check that failed on its last candidate, with
   the check command, a review-cap-reached parent's from the notes of each
   of its last reviews that asked for changes, and a review-incomplete
   parent's from the notes of each review of its last candidate that
-  finished asking for changes; with none, give --findings-file. The child
+  finished asking for changes, and a decision-needed parent's from the
+  DECISION NEEDED lines its last candidate's reply left (give the answer
+  with --context-file); with none, give --findings-file. The child
   works on factory/<childRunId> cut from that commit, with the parent's
   stored task, spec, issue, profiles, check, setup, timeouts, codexPath,
   commit and publish settings and max iterations; factory.json and the
@@ -894,7 +951,8 @@ Repository config: factory.json at the repository root, or --config <file>:
   candidate branch again and stops as candidate-moved, before creating
   anything, if the branch moved since. The child of a verification-failed
   parent skips baselineCheck, since its base is the candidate the check
-  failed on; every other child runs it as its parent did. It skips triage,
+  failed on, and so does the child of a decision-needed parent, whose base
+  was never checked; every other child runs it as its parent did. It skips triage,
   starts with a repair in a new session, and its max iterations count its
   own repairs only. The findings are stored as untrusted input for the
   repairer and both reviewers; --dispositions-file replaces the parent's
@@ -935,13 +993,17 @@ Repository config: factory.json at the repository root, or --config <file>:
   completed, passing or failing, it is copied to
   runs/<id>/candidates/<candidate>/artifacts/ (at most 50 MiB), listed in
   the report, and given to both reviewers to compare with the references.
-State: database and run data live in ${dirname(dbPath())}
+  When the check fails, the repair that follows is given the same files as
+  untrusted evidence, with the failure kind, exit code, output tail and the
+  paths of the full logs, and may read them.
+State: database and run data live in ${dirname(dbPath(stateRoot))}.
+Set ${STATE_DIR_ENV} to select a state directory for all commands.
   (worktrees, checkpoints, verification scratch, delivery patches under runs/<id>/).
 Auto-started worker: after trigger, repair, retrigger, approve, reject and
   spec-revise succeed, a worker --exit-when-idle is started in a session of its
   own when a run needs one and no worker runs (none when whether one runs is
   unknown; a warning says so). Its output is appended to
-  ${join(dirname(dbPath()), 'logs', 'worker-YYYY-MM-DD.log')}; its messages go to stderr.
+  ${join(dirname(dbPath(stateRoot)), 'logs', 'worker-YYYY-MM-DD.log')}; its messages go to stderr.
   --no-auto-worker on the command, or ${NO_AUTO_WORKER_ENV}=1, starts none;
   ${IDLE_MS_ENV}=<ms> sets its idle period (default 30000, 1 to 2147483647).
 Model presets (--model selects one; effort defaults from the preset and is
@@ -971,6 +1033,11 @@ Env (fake provider, read by the worker):
 }
 
 const cmd = process.argv[2]
+if (cmd === '--version' || cmd === '-v') {
+  console.log(factoryVersion ?? 'unknown')
+  process.exit(0)
+}
+const stateRoot = cmd === 'seed' ? defaultStateRoot() : configuredStateRoot()
 if (!cmd || cmd === '--help' || cmd === '-h') {
   usage()
   process.exit(0)
@@ -986,13 +1053,13 @@ if (cmd === 'worker') {
   const idleMs = idleFlag ?? DEFAULT_IDLE_MS
   // One worker per state root. The lock is the operating system's, so it
   // ends with this process however the process ends.
-  const lock = acquireWorkerLock()
+  const lock = acquireWorkerLock(stateRoot)
   if (!lock.acquired) {
     const who = lock.holder
     console.error(
       who
-        ? `another worker already runs on ${dirname(dbPath())}: pid ${who.pid}, started ${who.startedAt} from ${who.checkout}. Stop it first (kill ${who.pid}); two workers would pick up each other's runs.`
-        : `another worker already runs on ${dirname(dbPath())}; it has not recorded its pid yet. Stop it first.`,
+        ? `another worker already runs on ${dirname(dbPath(stateRoot))}: pid ${who.pid}, started ${who.startedAt} from ${who.checkout}. Stop it first (kill ${who.pid}); two workers would pick up each other's runs.`
+        : `another worker already runs on ${dirname(dbPath(stateRoot))}; it has not recorded its pid yet. Stop it first.`,
     )
     process.exit(1)
   }
@@ -1013,7 +1080,7 @@ if (cmd === 'worker') {
   })
   process.on('SIGINT', () => requestShutdown('SIGINT'))
   process.on('SIGTERM', () => requestShutdown('SIGTERM'))
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   durably.on('run:leased', (e) =>
     console.log(`[run:leased] ${e.jobName} ${e.runId}`),
   )
@@ -1087,8 +1154,8 @@ if (cmd === 'worker') {
   process.exit(0)
 } else if (cmd === 'trigger') {
   const a = args()
-  const input = await buildTriggerInput(withoutAutoWorkerFlag(a))
-  const durably = createAgentDurably()
+  const input = await buildTriggerInput(withoutAutoWorkerFlag(a), stateRoot)
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   const run = await durably.jobs.agentLoop.trigger(input)
   // Started before the JSON is printed, so the JSON never tells the caller
@@ -1100,7 +1167,7 @@ if (cmd === 'worker') {
         runId: run.id,
         status: run.status,
         target: input.target.kind,
-        db: dbPath(),
+        db: dbPath(stateRoot),
         // Without a worker the run stays pending; `start` says how to start
         // one. An auto-started worker may not hold the lock yet: `start` is
         // then null and `autoStarted` names it.
@@ -1119,7 +1186,7 @@ if (cmd === 'worker') {
   if (!runId) throw new Error('--run <id> required')
   // Read before the database is opened: a bad file starts nothing.
   const files = await readRepairFiles(withoutAutoWorkerFlag(a))
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   try {
     const { input, idempotencyKey, labels } = await startableRepair(
@@ -1140,7 +1207,7 @@ if (cmd === 'worker') {
           parentRunId: runId,
           baseCommit: input.target.baseRef,
           branch: `factory/${run.id}`,
-          db: dbPath(),
+          db: dbPath(stateRoot),
         },
         null,
         2,
@@ -1155,7 +1222,7 @@ if (cmd === 'worker') {
   if (format !== 'text' && format !== 'json')
     throw new Error('--format must be text or json')
   const { readOnce, runName } = await import('./ui/server.js')
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   const now = Date.now()
   const worker = workerStatus()
@@ -1250,15 +1317,15 @@ if (cmd === 'worker') {
     for (const r of shelved)
       out.push(`  ${r.id}  ${FACTORY_COMMAND} unarchive --run ${r.id}`)
   }
-  out.push('', workerLine(worker), `database: ${dbPath()}`)
+  out.push('', workerLine(worker), `database: ${dbPath(stateRoot)}`)
   console.log(
     format === 'json'
-      ? JSON.stringify({ tasks, worker, database: dbPath() }, null, 2)
+      ? JSON.stringify({ tasks, worker, database: dbPath(stateRoot) }, null, 2)
       : out.join('\n'),
   )
 } else if (cmd === 'status') {
   const runId = args()['run'] as string
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   const run = await durably.getRun(runId)
   const attempts = await durably.getStepAttempts(runId)
@@ -1336,7 +1403,7 @@ if (cmd === 'worker') {
   const format = a['format'] ?? 'text'
   if (format !== 'text' && format !== 'json')
     throw new Error('--format must be text or json')
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   let exitCode: number
   try {
     await durably.migrate()
@@ -1353,7 +1420,7 @@ if (cmd === 'worker') {
   const a = args()
   const runId = a['run']
   if (!runId) throw new Error('--run <id> required')
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   console.log(JSON.stringify(await durably.getWaits(runId), null, 2))
   await durably.db.destroy()
@@ -1362,7 +1429,7 @@ if (cmd === 'worker') {
   const runId = a['run']
   const waitId = a['wait']
   if (!runId || !waitId) throw new Error('--run <id> --wait <waitId> required')
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   try {
     const receipt = await decideRun(
@@ -1385,7 +1452,7 @@ if (cmd === 'worker') {
     throw new Error('--run <id> --notes-file <path> required')
   // Read before the database is opened: a bad file signals nothing.
   const notes = await readNotesFile(notesFile)
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   try {
     const receipt = await reviseSpec(durably, runId, notes, (line) =>
@@ -1407,7 +1474,7 @@ if (cmd === 'worker') {
     throw new Error(
       `resume does not accept ${other.map((key) => `--${key}`).join(', ')}`,
     )
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   try {
     await resumeUncertainRun(
@@ -1427,25 +1494,34 @@ if (cmd === 'worker') {
   const runId = a['run']
   if (!runId) throw new Error('--run <id> required')
   const other = Object.keys(a).filter(
-    (key) => !['run', 'no-auto-worker'].includes(key),
+    (key) => !['run', 'onto', 'no-auto-worker'].includes(key),
   )
   if (other.length)
     throw new Error(
-      `recheck takes only --run; not accepted: ${other.map((key) => `--${key}`).join(', ')}`,
+      `recheck takes only --run and --onto; not accepted: ${other.map((key) => `--${key}`).join(', ')}`,
     )
-  const durably = createAgentDurably()
+  const onto = a['onto']
+  if (onto === 'true' || onto === '')
+    throw new Error('--onto <ref> needs a commit or branch')
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   try {
     const { input, idempotencyKey, labels } = await startableRecheck(
       durably,
       runId,
+      onto,
     )
     const next = await durably.jobs.agentLoop.trigger(input, {
       idempotencyKey,
       labels,
     })
+    const moved = input.recheckOf.onto
     console.log(
-      `${next.disposition === 'created' ? 'new recheck' : 'already rechecked as'} ${next.id}; unchanged candidate of ${runId}`,
+      `${next.disposition === 'created' ? 'new recheck' : 'already rechecked as'} ${next.id}; ${
+        moved
+          ? `candidate of ${runId} moved onto ${moved.to.slice(0, 12)}`
+          : `unchanged candidate of ${runId}`
+      }`,
     )
     await startWorkerIfNeeded(durably, a)
   } finally {
@@ -1455,7 +1531,7 @@ if (cmd === 'worker') {
   const a = args()
   const runId = a['run']
   if (!runId) throw new Error('--run <id> required')
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   if (a['reload-config'] === 'true') {
     const run = await retriggerableRun(durably, runId)
@@ -1498,7 +1574,7 @@ if (cmd === 'worker') {
   if (a['run'] !== undefined)
     throw new Error('--run and --series exclude each other')
   if (seriesIds.length === 0) throw new Error('--series <id> required')
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   try {
     // One task after another, each as `archive --series` does it alone; a
@@ -1559,7 +1635,7 @@ if (cmd === 'worker') {
     throw new Error(
       '--run <id> required, or --series <id> for every stopped run of its task',
     )
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   try {
     const done = await archiveRun(durably, runId, {
@@ -1587,7 +1663,7 @@ if (cmd === 'worker') {
 } else if (cmd === 'unarchive') {
   const runIds = argValues('run')
   if (runIds.length === 0) throw new Error('--run <id> required')
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   try {
     for (const runId of runIds) {
@@ -1605,7 +1681,7 @@ if (cmd === 'worker') {
   const a = args()
   const apply = a['apply'] === 'true'
   const deleteBranches = a['delete-branches'] === 'true'
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   try {
     const plan = await planPrune(durably, { deleteBranches })
@@ -1646,12 +1722,50 @@ if (cmd === 'worker') {
   const runId = a['run']
   if (!runId) throw new Error('--run <id> required')
   const format = a['format'] ?? 'md'
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   const report = await buildReport(durably, runId)
   const text =
     format === 'json' ? reportToJson(report) : reportToMarkdown(report)
   await emit(text, a['out'])
+  await durably.db.destroy()
+} else if (cmd === 'compare' && args()['flow'] === 'true') {
+  const a = args()
+  // Every flag is checked before the database is opened.
+  if (a['runs'] !== undefined || a['trend'] !== undefined)
+    throw new Error(
+      '--flow reads every finished run; leave out --runs and --trend',
+    )
+  const days = parseTrendDays(a['days'])
+  const includeFake = a['include-fake'] === 'true'
+  const format = a['format'] ?? 'md'
+  if (format !== 'md' && format !== 'json')
+    throw new Error('--format must be md or json')
+  const { flowOf, flowToMarkdown } = await import('./engine/flow.js')
+  const { runName, scopeRuns } = await import('./ui/server.js')
+  const durably = createAgentDurably({ stateRoot })
+  await durably.migrate()
+  const now = Date.now()
+  const runs = await durably.getRuns({ jobName: durably.jobs.agentLoop.name })
+  const { own } = scopeRuns(runs, null)
+  const rows = runs.map((run) => ({ ...run, parentId: repairParentId(run) }))
+  const read = new Set(trendRunIds(rows, { now, days }))
+  const children = repairChildrenByParent(runs)
+  const entries = []
+  for (const row of rows.filter((r) => read.has(r.id)))
+    entries.push({
+      ...row,
+      name: runName(row.input),
+      repo: own.get(row.id)?.name ?? '',
+      report: await buildReport(durably, row.id, {
+        children: children.get(row.id) ?? [],
+      }),
+    })
+  const flow = flowOf(entries, { now, days, includeFake })
+  await emit(
+    format === 'json' ? JSON.stringify(flow, null, 2) : flowToMarkdown(flow),
+    a['out'],
+  )
   await durably.db.destroy()
 } else if (cmd === 'compare' && args()['trend'] === 'true') {
   const a = args()
@@ -1663,7 +1777,7 @@ if (cmd === 'worker') {
   const format = a['format'] ?? 'md'
   if (format !== 'md' && format !== 'json')
     throw new Error('--format must be md or json')
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   const now = Date.now()
   const runs = await durably.getRuns({ jobName: durably.jobs.agentLoop.name })
@@ -1695,7 +1809,7 @@ if (cmd === 'worker') {
       '--runs <id,id,...> required (comma-separated run ids), or --trend',
     )
   const format = a['format'] ?? 'md'
-  const durably = createAgentDurably()
+  const durably = createAgentDurably({ stateRoot })
   await durably.migrate()
   const reports: LoopReport[] = []
   for (const runId of runIds) reports.push(await buildReport(durably, runId))
@@ -1715,9 +1829,9 @@ if (cmd === 'worker') {
   if (!/^\d{1,5}$/.test(rawPort) || +rawPort < 1 || +rawPort > 65535)
     throw new Error('--port must be an integer between 1 and 65535')
   const { startUiServer } = await import('./ui/server.js')
-  const ui = await startUiServer({ port: Number(rawPort) })
+  const ui = await startUiServer({ port: Number(rawPort), stateRoot })
   console.log(`web UI: ${ui.url}`)
-  console.log(`database: ${dbPath()}`)
+  console.log(`database: ${dbPath(stateRoot)}`)
   console.log(
     'actions on the page call the same functions as approve, reject, spec-revise, retrigger and archive; no worker is started',
   )

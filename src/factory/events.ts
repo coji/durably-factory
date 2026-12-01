@@ -103,6 +103,36 @@ export function asThresholdException(
   return THRESHOLD_EXCEPTIONS.find((e) => e === value)
 }
 
+/**
+ * Why a reviewer returned a non-blocker it would otherwise have blocked on:
+ * a later round may block only on an earlier blocker left unfixed or a
+ * problem the repair brought (ADR-0062). The reviewer's own claim; kept,
+ * never checked.
+ */
+const LATER_ROUND_EXCEPTIONS = ['outside-repair'] as const
+export type LaterRoundException = (typeof LATER_ROUND_EXCEPTIONS)[number]
+
+/** `value` when it is the later-round mark; else undefined, as above. */
+export function asLaterRoundException(
+  value: unknown,
+): LaterRoundException | undefined {
+  return LATER_ROUND_EXCEPTIONS.find((e) => e === value)
+}
+
+/**
+ * Why a reviewer returned a test or check finding as a non-blocker: the
+ * failure the test or check would let through is not one the task, the
+ * spec's acceptance criteria or the owner context names (ADR-0063). The
+ * reviewer's own claim; kept, never checked.
+ */
+const TEST_EXCEPTIONS = ['unnamed-failure'] as const
+export type TestException = (typeof TEST_EXCEPTIONS)[number]
+
+/** `value` when it is the test-finding mark; else undefined, as above. */
+export function asTestException(value: unknown): TestException | undefined {
+  return TEST_EXCEPTIONS.find((e) => e === value)
+}
+
 const reviewFindingSchema = z.object({
   severity: z.enum(['blocker', 'non-blocker']),
   title: z.string(),
@@ -112,6 +142,8 @@ const reviewFindingSchema = z.object({
   likelihood: z.number().optional(),
   impact: z.number().optional(),
   thresholdException: z.enum(THRESHOLD_EXCEPTIONS).optional(),
+  laterRoundException: z.enum(LATER_ROUND_EXCEPTIONS).optional(),
+  testException: z.enum(TEST_EXCEPTIONS).optional(),
 })
 
 const reviewFindingsSchema = z.object({
@@ -164,6 +196,9 @@ export const FactoryEventSchema = z.discriminatedUnion('type', [
         `implementer notes are over ${IMPLEMENTER_NOTES_MAX_BYTES} bytes`,
       )
       .optional(),
+    // The DECISION NEEDED lines of those NOTES (ADR-0067); the run stops
+    // before the check. Absent: none, as on every event before it existed.
+    decisionNeeded: z.array(z.string().min(1)).min(1).optional(),
   }),
   z.object({
     type: z.literal('verify.completed'),
@@ -223,6 +258,7 @@ export const FactoryEventSchema = z.discriminatedUnion('type', [
         'verification-failed',
         'review-cap-reached',
         'generate-failed',
+        'decision-needed',
       ]),
       candidate: candidateSchema.nullable(),
       iterations: z.number(),
@@ -232,6 +268,7 @@ export const FactoryEventSchema = z.discriminatedUnion('type', [
       fake: z.boolean(),
       delivery: deliverySchema.nullable(),
       worktreeCleanupWarning: z.string().nullable().optional(),
+      decisionNeeded: z.array(z.string().min(1)).min(1).optional(),
     }),
   }),
 ])

@@ -100,11 +100,30 @@ export function usesReviewMaterials(
 
 export type ReviewSessionMode = 'fresh' | 'reuse-experiment'
 
+/**
+ * What a review after a repair may block on (ADR-0062): "scoped", only an
+ * earlier blocker left unfixed, a defect the repair introduced or a problem
+ * inside the repair's diff; "whole", anything.
+ */
+export type ReviewLaterRounds = 'scoped' | 'whole'
+
+/**
+ * What a failed check does to the reviews beside it with `parallelReview`
+ * (ADR-0064): "finish", a review already sent runs to its answer, which
+ * goes to the next repair; "cancel", it is ended at once, as before. A
+ * review not yet sent is skipped either way.
+ */
+export type ReviewOnFailedCheck = 'finish' | 'cancel'
+
 export interface FactorySetup {
   reviewSessionMode?: ReviewSessionMode
   prompts?: import('./prompt-policy.js').PromptPolicies
   automaticRetryLimit?: number
-  recheckOf?: { runId: string; candidateCommit: string }
+  recheckOf?: {
+    runId: string
+    candidateCommit: string
+    onto?: { from: string; to: string }
+  }
   /** True when every role runs the fake provider. Roles never mix the two. */
   fake: boolean
   contextMode: ContextMode
@@ -202,6 +221,18 @@ export interface FactorySetup {
    * existed, absent on a run set up before it existed.
    */
   reviewBlockerThreshold?: number | null
+  /**
+   * What a code or spec review after a repair may block on, fixed at
+   * trigger (ADR-0062). Absent, as on a run set up before it existed:
+   * "whole", every round may block on anything.
+   */
+  reviewLaterRounds?: ReviewLaterRounds
+  /**
+   * What a failed check does to the reviews beside it with
+   * `parallelReview`, fixed at trigger (ADR-0064). Absent, as on a run set
+   * up before it existed: "cancel".
+   */
+  reviewOnFailedCheck?: ReviewOnFailedCheck
   /**
    * The spec stages, fixed at trigger: set only on a repository run whose
    * `factory.json` configures them and that was given no `--spec-file`.
@@ -383,6 +414,13 @@ export interface RepairOrigin {
   candidateCommit: string
   /** How the parent ended; absent on a run set up before it was kept. */
   parentConclusion?: RepairParentConclusion
+  /**
+   * The blockers of the parent's last review round, as the factory copied
+   * them from its stored reviews: set only with "scoped" later rounds on a
+   * parent that stopped at its review cap, so this run's first review is a
+   * later round of that one (ADR-0062).
+   */
+  parentBlockers?: string
 }
 
 export interface VerificationResult {
@@ -461,16 +499,29 @@ export type ParallelReviewStepResult =
 export interface TestProbeRule {
   glob: string
   command: string[]
+  /**
+   * Appended after `command` on the base side only, such as a runner's
+   * stop-at-first-failure flag (ADR-0065); absent, the base runs `command`.
+   */
+  baseArgs?: string[]
+  /**
+   * The base side's time limit, below the run's `checkTimeoutMs`
+   * (ADR-0065); absent, the base side has `checkTimeoutMs` as before.
+   */
+  baseTimeoutMs?: number
 }
 
 /**
  * One side of one probed test file: its exit code, or why it could not run
  * (the base could not be prepared, the command did not start, or it timed
- * out). `elapsedMs` is 0 for a side that was never started.
+ * out). `elapsedMs` is 0 for a side that was never started. A base side
+ * stopped at its rule's `baseTimeoutMs` also records that limit as
+ * `stoppedAtMs` (ADR-0065): it did not finish on the base within it, which
+ * is not the same as could not run.
  */
 export type TestProbeSide =
   | { ran: true; exitCode: number | null; elapsedMs: number }
-  | { ran: false; reason: string; elapsedMs: number }
+  | { ran: false; reason: string; elapsedMs: number; stoppedAtMs?: number }
 
 /**
  * One test file the probe ran on the base and on the candidate, with the
@@ -481,7 +532,19 @@ export type TestProbeSide =
  */
 export interface TestProbeFile {
   path: string
+  /** The candidate side's argv, and the base side's without `baseCommand`. */
   command: string[]
+  /**
+   * The base side's argv when its rule has `baseArgs` and the base side
+   * started: `command` with them appended (ADR-0065). Absent otherwise.
+   */
+  baseCommand?: string[]
+  /**
+   * The base side's limit when its rule's `baseTimeoutMs` was below
+   * `checkTimeoutMs` and the base side started (ADR-0065). Absent
+   * otherwise.
+   */
+  baseTimeoutMs?: number
   base: TestProbeSide
   candidate: TestProbeSide
   baseOutputTail: string
@@ -517,6 +580,7 @@ export interface FactoryOutcome {
     | 'verification-failed'
     | 'review-cap-reached'
     | 'generate-failed'
+    | 'decision-needed'
   candidate: SealedCandidate | null
   iterations: number
   reviewRounds: number
@@ -525,6 +589,11 @@ export interface FactoryOutcome {
   fake: boolean
   /** What the human receives; null when the run produced nothing to act on. */
   delivery: Delivery | null
+  /**
+   * The DECISION NEEDED lines of the last candidate's NOTES, for a
+   * `decision-needed` run (ADR-0067); absent on every other conclusion.
+   */
+  decisionNeeded?: string[]
   /**
    * Why the worktree could not be removed after the approved delivery was
    * recorded; null when it was. Absent when there was nothing to remove.
@@ -541,6 +610,13 @@ export interface FactoryState {
   verification: VerificationResult | null
   reviews: ReviewVerdict[]
   reviewRounds: number
+  /**
+   * The last counted review round that asked for changes: the candidate it
+   * reviewed and its verdicts. Kept across repairs, unlike `reviews`, so a
+   * later round knows which blockers came before and which candidate the
+   * repair started from (ADR-0062). Absent until such a round.
+   */
+  blockedRound?: { candidate: SealedCandidate; reviews: ReviewVerdict[] }
   implementationSession: SessionRef | null
   /**
    * Whether a repair on its own profile continues the implementation
@@ -560,6 +636,11 @@ export interface FactoryState {
    * as untrusted. Null when its reply had none.
    */
   implementerNotes: string | null
+  /**
+   * The DECISION NEEDED lines the current candidate's reply left: the run
+   * stops before its check (ADR-0067). Absent or empty: none.
+   */
+  decisionNeeded?: string[]
   approval: 'approved' | 'rejected' | null
   outcome: FactoryOutcome | null
 }
@@ -572,6 +653,14 @@ export interface FactoryState {
 export interface StoredImplementerNotes {
   role: CodeRole
   notes: string
+}
+
+/**
+ * The DECISION NEEDED lines a candidate step stores beside the notes, from a
+ * run whose prompts ask for them (ADR-0067). Absent: none.
+ */
+export interface StoredDecisionNeeded {
+  decisionNeeded?: string[]
 }
 
 /**

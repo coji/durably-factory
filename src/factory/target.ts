@@ -1,8 +1,3 @@
-import type {
-  CandidateRef,
-  GeneratedChanges,
-  ReviewSnapshots,
-} from '../engine/types.js'
 /**
  * What a factory is pointed at.
  *
@@ -18,6 +13,13 @@ import type {
  * provider is, because a worker that picks the run back up has only the
  * database to work from.
  */
+import type { CheckFailureKind } from '../engine/check-failure.js'
+import type {
+  CandidateChanges,
+  CandidateRef,
+  GeneratedChanges,
+  ReviewSnapshots,
+} from '../engine/types.js'
 import type { GradeResult } from '../engine/verification.js'
 import type { ReferenceFiles } from './references.js'
 import type { FactorySetup, ProfileRole, TestProbeRule } from './types.js'
@@ -132,7 +134,8 @@ export interface RepoTargetConfig {
   references?: ReferenceFiles
   /**
    * The directory, relative to the worktree, a completed check leaves its
-   * own outputs in; copied beside each candidate's diff for the reviewers.
+   * own outputs in; copied beside each candidate's diff for the reviewers,
+   * and for the repair after a check the candidate failed.
    * Absent: none.
    */
   checkArtifacts?: string
@@ -184,20 +187,43 @@ export interface RepoTargetConfig {
     findingsKind?: 'check-output' | 'findings'
     /** How the parent ended; absent on a run stored before it was kept. */
     parentConclusion?: RepairParentConclusion
+    /**
+     * The check that failed on a verification-failed parent's last
+     * candidate, when the findings were built from it: shown to the first
+     * repair with its logs and artifacts. Absent otherwise, and on a run
+     * stored before it was kept.
+     */
+    parentCheck?: ParentCheckEvidence
   } | null
+}
+
+/**
+ * What `factory repair` records of the check that failed on its parent's
+ * last candidate: the stored verdict's kind, exit code and log paths, and
+ * the directory the factory copied that check's artifacts to, when the
+ * parent had `checkArtifacts`.
+ */
+export interface ParentCheckEvidence {
+  failureKind: CheckFailureKind | null
+  exitCode: number | null
+  log: { stdoutPath: string; stderrPath: string; writeError?: string } | null
+  artifactsDir: string | null
 }
 
 /**
  * How a repair run's parent ended: approved and delivered, stopped with its
  * last candidate failing the check, stopped with reviewers still asking
  * for changes after the review cap, or failed because a review of its last
- * candidate, which passed the check, did not finish (ADR-0030).
+ * candidate, which passed the check, did not finish (ADR-0030), or stopped
+ * before the check because its implementer asked for an owner decision
+ * (ADR-0067).
  */
 export type RepairParentConclusion =
   | 'approved'
   | 'verification-failed'
   | 'review-cap-reached'
   | 'review-incomplete'
+  | 'decision-needed'
 
 export type TargetConfig = SubjectTargetConfig | RepoTargetConfig
 
@@ -472,6 +498,16 @@ export interface Target {
   reviewCwd(candidate: CandidateRef): string
   /** Trusted change summary and originals, for reviewers who see only the candidate. */
   reviewContext(candidate: CandidateRef): Promise<string>
+  /**
+   * Write the diff and changed-file list from an earlier sealed candidate to
+   * this one, beside this candidate's own, for a later review round
+   * (ADR-0062). Both commits are fixed, so writing again gives the same
+   * bytes. Only a target whose candidates are commits implements it.
+   */
+  repairChanges?(
+    from: CandidateRef,
+    to: CandidateRef,
+  ): Promise<CandidateChanges | null>
   /**
    * Write the factory's copy of each registered stage context from its
    * stored content and return their paths, which every reviewer may read,

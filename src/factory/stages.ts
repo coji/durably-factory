@@ -24,6 +24,7 @@ import { z } from 'zod'
 
 import { runChild } from '../engine/child.js'
 import { SPEC_CHECK_FAILED_MESSAGE } from '../engine/failure-reasons.js'
+import { writeFileDiff } from '../engine/git.js'
 import {
   boundedDenials,
   type AgentProvider,
@@ -40,20 +41,23 @@ import {
   type VerificationOutcome,
 } from '../engine/verification.js'
 import {
+  decisionNeededLines,
   parseCodeResponse,
   repairFindings,
   type CodeResponse,
 } from './code-response.js'
 import { SpecEventSchema, type SpecEvent } from './events.js'
 import { readInputFile } from './input-file.js'
-import { agentLogsDirBeside } from './layout.js'
+import { agentLogsDirBeside, specRevisionsDirOf } from './layout.js'
 import { specAction } from './policy.js'
-import { promptVersionOf } from './prompt-version.js'
+import { asksForDecisions, promptVersionOf } from './prompt-version.js'
 import {
   codePrompt,
   blockerNotes,
   untrustedSection,
   expandReviewCommand,
+  failedCheckReadableFiles,
+  type FailedCheckEvidence,
   LOCAL_INSTRUCTIONS_INPUT,
   localInstructions,
   parseFindingsOutput,
@@ -61,6 +65,10 @@ import {
   parseReviewOutput,
   reviewLocations,
   reviewPrompt,
+  earlierBlockersOf,
+  NO_EARLIER_FINDINGS_BLOCKERS,
+  type ReviewRoundScope,
+  type SpecRoundScope,
   specAuthorPrompt,
   specBlockerText,
   specFixPrompt,
@@ -74,7 +82,7 @@ import {
   specBlockers,
   type SpecState,
 } from './reducer.js'
-import { referencePaths } from './references.js'
+import { checkArtifactFiles, referencePaths } from './references.js'
 import {
   checkStageContextName,
   MAX_CONTEXT_BYTES,
@@ -119,6 +127,7 @@ import {
   type SpecVersion,
   type StageArgs,
   type StageHandler,
+  type StoredDecisionNeeded,
   type StoredImplementerNotes,
   TEST_PROBE_CONTEXT,
   type TestProbeRecord,
@@ -128,6 +137,65 @@ import {
 function requireCandidate(state: StageArgs['state']) {
   if (!state.candidate) throw new Error('stage requires a candidate')
   return state.candidate
+}
+
+/**
+ * The check a repair follows, as the reviewers of its candidate would see
+ * it: the run's own failed verification of the candidate to repair, or, for
+ * the first repair of a repair run built from its parent's check failure,
+ * what `factory repair` recorded of that check. Null on every other call.
+ */
+export async function failedCheckOf(
+  state: Pick<FactoryState, 'setup' | 'verification' | 'candidate'>,
+  role: 'implement' | 'repair',
+  target: Pick<Target, 'checkArtifacts'>,
+  options: { fromParentCheck: boolean },
+): Promise<FailedCheckEvidence | null> {
+  if (role !== 'repair') return null
+  const repairOf =
+    state.setup.target.kind === 'repo' ? state.setup.target.repairOf : null
+  if (options.fromParentCheck) {
+    const parent = repairOf?.parentCheck
+    if (!parent) return null
+    const files = parent.artifactsDir
+      ? await checkArtifactFiles(parent.artifactsDir)
+      : []
+    return {
+      failureKind: parent.failureKind,
+      exitCode: parent.exitCode,
+      // The FINDINGS block already holds the stored tail.
+      output: null,
+      log: parent.log,
+      artifacts:
+        parent.artifactsDir && files.length > 0
+          ? { dir: parent.artifactsDir, files }
+          : null,
+    }
+  }
+  const verification = state.verification
+  const candidate = state.candidate
+  if (
+    !verification ||
+    verification.passed ||
+    !candidate ||
+    verification.targetId !== candidate.id
+  )
+    return null
+  return {
+    failureKind: verification.failureKind ?? null,
+    exitCode: verification.exitCode,
+    output: verification.stdout,
+    log: verification.log
+      ? {
+          stdoutPath: verification.log.stdoutPath,
+          stderrPath: verification.log.stderrPath,
+          ...(verification.log.writeError
+            ? { writeError: verification.log.writeError }
+            : {}),
+        }
+      : null,
+    artifacts: (await target.checkArtifacts?.(candidate)) ?? null,
+  }
 }
 
 /**
@@ -249,6 +317,9 @@ export const codeStage: StageHandler = async ({
             : null,
         )
       : []
+  const failedCheck = await failedCheckOf(state, role, target, {
+    fromParentCheck: fromFindings !== null && checkDiagnostics,
+  })
   const promptArgs: Parameters<typeof codePrompt>[0] = {
     repairFindings: findings,
     requiresNotes: tracked && (commands.length > 0 || findings.length > 0),
@@ -256,6 +327,7 @@ export const codeStage: StageHandler = async ({
     iteration,
     repairNotes: state.repairNotes,
     failedCheckReviews: state.failedCheckReviews,
+    failedCheck,
     task: target.taskBrief(),
     rules: target.implementationRules({
       policy: state.setup.prompts?.[role]?.mode !== 'replace',
@@ -277,7 +349,12 @@ export const codeStage: StageHandler = async ({
     // Read from the reviews themselves, never from the notes' text.
     repairsReviewFeedback: repairsReviewFeedback(state),
   }
-  const references = referencePaths(promptArgs.references)
+  // The owner's reference files, and the logs and artifacts of the check
+  // the candidate failed: outside the worktree, read only.
+  const readable = [
+    ...referencePaths(promptArgs.references),
+    ...failedCheckReadableFiles(failedCheck),
+  ]
   const runCodeCall = (
     suffix: string,
     prompt: string,
@@ -294,8 +371,7 @@ export const codeStage: StageHandler = async ({
           providerName: profile.provider,
           prompt,
           workdir: target.workdir,
-          // The owner's reference files, outside the worktree, read only.
-          ...(references.length > 0 ? { readableFiles: references } : {}),
+          ...(readable.length > 0 ? { readableFiles: readable } : {}),
           timeoutMs: state.setup.agentTimeoutMs,
           ...idleLimitOf(state.setup),
           // A call the factory's timer stops is settled; what it left in the
@@ -446,23 +522,34 @@ export const codeStage: StageHandler = async ({
   // candidate they explain, so a replay and the report read them back and
   // never parse the reply again. A stopped call settled no reply, so it
   // leaves none.
+  // From prompt version 6 its DECISION NEEDED lines are kept beside them:
+  // the run then stops before the check and any review (ADR-0067).
   const sealed: SealedCandidate & {
     implementerNotes?: StoredImplementerNotes
-  } = await step.run(`${key}:candidate`, async (signal, attempt) => {
-    const notes = timedOut ? null : parseImplementerNotes(call.text)
-    return {
-      ...(await target.seal({
-        iteration,
-        runId: step.runId,
-        attemptId: attempt.id,
-        signal,
-      })),
-      ...(generation?.changes ? { generated: generation.changes } : {}),
-      ...(timedOut ? { timedOut } : {}),
-      ...(notes ? { implementerNotes: { role, notes } } : {}),
-    }
-  })
-  const { implementerNotes, ...candidate } = sealed
+  } & StoredDecisionNeeded = await step.run(
+    `${key}:candidate`,
+    async (signal, attempt) => {
+      const notes = timedOut ? null : parseImplementerNotes(call.text)
+      const decisions = asksForDecisions(
+        promptVersionOf(state.setup.instructionsVersion),
+      )
+        ? decisionNeededLines(notes)
+        : []
+      return {
+        ...(await target.seal({
+          iteration,
+          runId: step.runId,
+          attemptId: attempt.id,
+          signal,
+        })),
+        ...(generation?.changes ? { generated: generation.changes } : {}),
+        ...(timedOut ? { timedOut } : {}),
+        ...(notes ? { implementerNotes: { role, notes } } : {}),
+        ...(decisions.length > 0 ? { decisionNeeded: decisions } : {}),
+      }
+    },
+  )
+  const { implementerNotes, decisionNeeded, ...candidate } = sealed
   // A separate repair session is not the implementation session: the one on
   // record stays, and the next repair starts new again. A repair that may
   // continue across an effort change records the session it returned, as
@@ -499,6 +586,7 @@ export const codeStage: StageHandler = async ({
     candidate,
     session,
     ...(implementerNotes ? { implementerNotes: implementerNotes.notes } : {}),
+    ...(decisionNeeded?.length ? { decisionNeeded } : {}),
   }
 }
 
@@ -607,11 +695,13 @@ export const reviewStage: StageHandler = async ({
  * `step.all` (ADR-0029). The steps keep the names the two stages give them
  * one after the other, so a report reads them the same way. The reviewers
  * read the candidate's sealed tree and diff, never the worktree the check
- * runs in. A failed check ends the reviews still running: each call is
- * settled as cancelled with the usage it had reported, and a review that
- * already answered is kept on record but not counted: its verdict and
- * findings go to the next repair, after the check failure. The stage ends
- * once every branch has.
+ * runs in. A failed check skips a review not yet sent. A review already
+ * sent runs to its answer under `reviewOnFailedCheck: "finish"`
+ * (ADR-0064); otherwise, as on a run set up before it, it is ended and
+ * settled as cancelled with the usage it had reported. A review that
+ * answered is kept on record but not counted: its verdict and findings go
+ * to the next repair, after the check failure. The stage ends once every
+ * branch has.
  */
 const verifyReviewStage: StageHandler = async (args) => {
   const { step, key, services } = args
@@ -638,7 +728,8 @@ const verifyReviewStage: StageHandler = async (args) => {
     candidate,
     snapshotOnly: true,
   })
-  // One controller for the round: a failed check ends both reviewers.
+  // One controller for the round: a failed check skips both reviewers, or
+  // ends them when they were sent (see `reviewOnce`).
   const superseded = new AbortController()
   const acceptance = `${key}:acceptance`
   const correctness = `${reviewKey}:correctness`
@@ -820,6 +911,50 @@ function verifyCandidate(
 }
 
 /**
+ * Where a code review round on `candidate` stands (ADR-0062). Null unless
+ * the run fixed "scoped" later rounds. A later round follows the last
+ * counted round that asked for changes on another candidate, and is shown
+ * that round's blockers and the diff from its candidate to this one. The
+ * first review of a repair run whose parent stopped at its review cap is a
+ * later round of the parent's last round. Every other round is a first one,
+ * a review of the same candidate again included. Only a findings-json
+ * reviewer is given the scope; a verdict reviewer reviews every round whole.
+ */
+export async function reviewRoundScopeOf(
+  state: Pick<FactoryState, 'setup' | 'blockedRound'>,
+  candidate: CandidateRef,
+  target: Pick<Target, 'repairChanges'>,
+): Promise<ReviewRoundScope | null> {
+  const { setup } = state
+  if (setup.reviewLaterRounds !== 'scoped') return null
+  const earlier = state.blockedRound
+  if (earlier && earlier.candidate.id !== candidate.id)
+    return {
+      round: 'later',
+      earlierBlockers:
+        earlierBlockersOf(
+          earlier.reviews,
+          (lens) =>
+            reviewInvocationOf(setup, lens as ReviewSlot)?.output ===
+            'findings-json',
+        ) || NO_EARLIER_FINDINGS_BLOCKERS,
+      earlierCandidate: earlier.candidate.id,
+      repairChanges:
+        (await target.repairChanges?.(earlier.candidate, candidate)) ?? null,
+    }
+  const parent = setup.repairOf
+  if (!earlier && parent?.parentBlockers)
+    return {
+      round: 'later',
+      earlierBlockers: parent.parentBlockers,
+      earlierCandidate: `commit ${parent.candidateCommit}, the last candidate of factory run ${parent.runId}`,
+      // The run's base is that candidate, so its own diff is the repair.
+      repairChanges: candidate.changes ?? null,
+    }
+  return { round: 'first' }
+}
+
+/**
  * One review round on `candidate`: each lens's call, and the removal of
  * what the round extracted. With `snapshotOnly`, on a target with review
  * snapshots, every reviewer reads the candidate's sealed tree and diff and
@@ -913,6 +1048,13 @@ async function reviewRoundOf(args: {
     }
   }
   const round = state.reviewRounds + 1
+  // Where this round stands under "scoped" later rounds (ADR-0062), worked
+  // out once for both reviewers and only when a call is about to be made:
+  // the repair diff is written from two fixed commits, so a replay that
+  // writes it again writes the same bytes.
+  let roundScope: Promise<ReviewRoundScope | null> | null = null
+  const roundScopeFor = () =>
+    (roundScope ??= reviewRoundScopeOf(state, candidate, target))
   const reviewOnce = async (
     lens: ReviewSlot,
     signal: AbortSignal,
@@ -938,6 +1080,10 @@ async function reviewRoundOf(args: {
           })
         : null
     const trees = own?.trees ?? null
+    // A verdict review has no list of blockers to hold a later round to,
+    // so it reviews every round whole (ADR-0062).
+    const scope = output === 'findings-json' ? await roundScopeFor() : null
+    const repairChanges = scope?.round === 'later' ? scope.repairChanges : null
     const context = reviewPrompt(
       lens,
       experimental
@@ -969,6 +1115,9 @@ async function reviewRoundOf(args: {
         blockerThreshold: setup.reviewBlockerThreshold ?? 0,
         // In the context too, so every review form gets the same notes.
         implementerNotes,
+        // In the context too, so the prompt, the input after a command and
+        // the local instructions all carry the same rule (ADR-0062).
+        roundScope: scope,
       },
     )
     // `{base}` and `{head}` are the run's base commit and this candidate's.
@@ -1001,6 +1150,7 @@ async function reviewRoundOf(args: {
                   snapshots: own.trees,
                   stageFiles: stageCopies?.files ?? [],
                   implementerNotesFile: implementerNotes?.path ?? null,
+                  repairChanges,
                 }),
           )
         : trees
@@ -1054,7 +1204,13 @@ async function reviewRoundOf(args: {
       providerName: profile.provider,
       prompt: input,
       workdir,
-      readableFiles,
+      readableFiles: repairChanges
+        ? [
+            ...readableFiles,
+            repairChanges.diffPath,
+            repairChanges.changedFilesPath,
+          ]
+        : readableFiles,
       ...(settings ? { review: settings } : {}),
       timeoutMs: setup.agentTimeoutMs,
       ...idleLimitOf(setup),
@@ -1081,8 +1237,20 @@ async function reviewRoundOf(args: {
           }
         : {}),
       configVersion: setup.configVersion,
+      // A failed check keeps a review from being sent; one already sent
+      // finishes, so its findings reach the repair, unless the run was set
+      // up to cancel it or before the choice existed (ADR-0064).
       ...(superseded
-        ? { supersede: { signal: superseded, reason: REVIEW_CANCEL_REASON } }
+        ? {
+            supersede: {
+              signal: superseded,
+              reason: REVIEW_CANCEL_REASON,
+              onceSent:
+                setup.reviewOnFailedCheck === 'finish'
+                  ? ('finish' as const)
+                  : ('cancel' as const),
+            },
+          }
         : {}),
     })
     if (result.cancelled)
@@ -1242,14 +1410,25 @@ export const stopStage: StageHandler = async ({
 }) => {
   const target = services.target
   if (state.candidate) await target.assertIntact(state.candidate)
+  // A candidate whose reply asked for an owner decision is kept, sealed and
+  // with its diff, unchecked and unreviewed (ADR-0067).
+  const decisions = state.decisionNeeded ?? []
   return step.run(`${key}:result`, async () => ({
     type: 'factory.finished' as const,
-    outcome: outcome(
-      state,
-      state.verification?.passed ? 'review-cap-reached' : 'verification-failed',
-      null,
-      target.workdir,
-    ),
+    outcome:
+      decisions.length > 0
+        ? {
+            ...outcome(state, 'decision-needed', null, target.workdir),
+            decisionNeeded: decisions,
+          }
+        : outcome(
+            state,
+            state.verification?.passed
+              ? 'review-cap-reached'
+              : 'verification-failed',
+            null,
+            target.workdir,
+          ),
   }))
 }
 
@@ -1302,7 +1481,7 @@ const specSignalSchema = z.object({
  * What a reviewer is sent: with local instructions, its command or the fixed
  * instruction; otherwise its command, if any, before the review context.
  */
-function reviewInputOf(
+export function reviewInputOf(
   local: boolean,
   command: string | null,
   context: string,
@@ -1563,15 +1742,54 @@ export async function runSpecStages(args: SpecStageArgs): Promise<SpecOutcome> {
   // round that runs a command or local instructions: extraction is not
   // safe to race, and the base commit never changes across the run.
   let specBaseTree: Promise<string> | null = null
+  // Where a round stands under "scoped" later rounds (ADR-0062). A later
+  // round's earlier version and the diff from it are written before the
+  // round, from stored content alone, so a replay writes the same bytes.
+  const revisionsDir = specRevisionsDirOf(dirname(setup.checkpointsDir))
+  const roundScopeOf = async (
+    round: number,
+  ): Promise<SpecRoundScope | null> => {
+    if (setup.reviewLaterRounds !== 'scoped') return null
+    const blockers = specBlockers(state)
+    if (round === 1 || !state.previous || blockers.length === 0)
+      return { round: 'first' }
+    await mkdir(revisionsDir, { recursive: true })
+    const previousSpecPath = join(revisionsDir, `round-${round}-previous.md`)
+    const revisionDiffPath = join(revisionsDir, `round-${round}.diff`)
+    await writeFile(previousSpecPath, state.previous.content, 'utf8')
+    await writeFileDiff(previousSpecPath, spec.specPath, revisionDiffPath)
+    return {
+      round: 'later',
+      // A verdict reviewer's notes are not a list of blockers (ADR-0062).
+      earlierBlockers:
+        blockers
+          .filter(
+            (r) =>
+              spec.reviewers.find((x) => x.name === r.name)?.invocation
+                ?.output === 'findings-json',
+          )
+          .map((r) => `${r.name}:\n${specBlockerText(r)}`)
+          .join('\n\n') || NO_EARLIER_FINDINGS_BLOCKERS,
+      previousSpecPath,
+      revisionDiffPath,
+    }
+  }
   const reviewOnce = async (
     reviewer: SpecReviewer,
     round: number,
+    roundScope: SpecRoundScope | null,
     signal: AbortSignal,
     attempt: StepAttemptContext,
   ): Promise<SpecReviewResult> => {
     const { name, profile, invocation } = reviewer
     const output = invocation?.output ?? 'verdict'
     const commandMode = usesReviewMaterials(invocation)
+    // A verdict reviewer reviews every round whole (ADR-0062).
+    const scope = output === 'findings-json' ? roundScope : null
+    const revisionFiles =
+      scope?.round === 'later'
+        ? [scope.previousSpecPath, scope.revisionDiffPath]
+        : []
     const context = specReviewPrompt({
       policy: setup.prompts?.['spec-review'],
       promptVersion: promptVersionOf(setup.instructionsVersion),
@@ -1582,6 +1800,7 @@ export async function runSpecStages(args: SpecStageArgs): Promise<SpecOutcome> {
       untrusted: task,
       output,
       references,
+      roundScope: scope,
     })
     // `{effort}` and `{base}` only: no candidate exists yet, and trigger
     // refuses `{head}`.
@@ -1611,6 +1830,7 @@ export async function runSpecStages(args: SpecStageArgs): Promise<SpecOutcome> {
           : specReviewLocations({
               worktree: target.workdir,
               specPath: spec.specPath,
+              roundScope: scope,
             }),
       )
     }
@@ -1620,7 +1840,12 @@ export async function runSpecStages(args: SpecStageArgs): Promise<SpecOutcome> {
           context: invocation.context,
           output,
           readableDirs: commandMode
-            ? [target.workdir, specDir, ...(references ? [references.dir] : [])]
+            ? [
+                target.workdir,
+                specDir,
+                ...(revisionFiles.length > 0 ? [revisionsDir] : []),
+                ...(references ? [references.dir] : []),
+              ]
             : [],
         }
       : null
@@ -1630,7 +1855,11 @@ export async function runSpecStages(args: SpecStageArgs): Promise<SpecOutcome> {
       providerName: profile.provider,
       prompt: input,
       workdir,
-      readableFiles: [spec.specPath, ...referencePaths(references)],
+      readableFiles: [
+        spec.specPath,
+        ...revisionFiles,
+        ...referencePaths(references),
+      ],
       ...(settings ? { review: settings } : {}),
       specReviewer: name,
       timeoutMs: setup.agentTimeoutMs,
@@ -1661,6 +1890,7 @@ export async function runSpecStages(args: SpecStageArgs): Promise<SpecOutcome> {
     const materials = spec.reviewers.some((r) =>
       usesReviewMaterials(r.invocation),
     )
+    const scope = await roundScopeOf(round)
     let results: Record<string, SpecReviewResult>
     try {
       results = await step.all(
@@ -1668,7 +1898,7 @@ export async function runSpecStages(args: SpecStageArgs): Promise<SpecOutcome> {
           spec.reviewers.map((reviewer) => [
             specReviewStep(round, reviewer.name),
             (signal: AbortSignal, attempt: StepAttemptContext) =>
-              reviewOnce(reviewer, round, signal, attempt),
+              reviewOnce(reviewer, round, scope, signal, attempt),
           ]),
         ),
       )
